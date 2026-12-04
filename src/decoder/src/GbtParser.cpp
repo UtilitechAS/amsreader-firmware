@@ -9,11 +9,12 @@
 #include <string.h>
 #include <stdlib.h>   // malloc/free (was relying on a transitive include)
 
-int8_t GBTParser::parse(uint8_t *d, DataParserContext &ctx) {
+int8_t GBTParser::parse(uint8_t *d, DataParserContext &ctx, uint16_t capacity) {
     GBTHeader* h = (GBTHeader*) (d);
     uint16_t sequence = ntohs(h->sequence);
 
     if(h->flag != GBT_TAG) return DATA_PARSE_BOUNDARY_FLAG_MISSING;
+    if(ctx.length < sizeof(GBTHeader) + h->size) return DATA_PARSE_FAIL;
 
     if(sequence == 1) {
         if(buf == NULL) buf = (uint8_t *)malloc((size_t)1024); // TODO find out from first package ?
@@ -22,7 +23,7 @@ int8_t GBTParser::parse(uint8_t *d, DataParserContext &ctx) {
         return DATA_PARSE_FAIL;
     }
 
-    if(buf == NULL) return DATA_PARSE_FAIL;
+    if(buf == NULL || pos + h->size > 1024) return DATA_PARSE_FAIL;
 
     uint8_t* ptr = (uint8_t*) &h[1];
     memcpy(buf + pos, ptr, h->size);
@@ -31,6 +32,8 @@ int8_t GBTParser::parse(uint8_t *d, DataParserContext &ctx) {
 
     if((h->control & 0x80) == 0x00) {
         return DATA_PARSE_INTERMEDIATE_SEGMENT;
+    } else if(pos > capacity) {
+        return DATA_PARSE_FAIL;
     } else {
         memcpy((uint8_t *) d, buf, pos);
     }

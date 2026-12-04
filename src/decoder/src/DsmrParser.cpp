@@ -27,14 +27,16 @@ int8_t DSMRParser::parse(uint8_t *buf, DataParserContext &ctx, bool verified, Pr
         }
     }
     if(!reachedEnd) return DATA_PARSE_INCOMPLETE;
-    buf[ctx.length+1] = '\0';
+    // Terminate in place of the LF, which can be the last byte received
+    buf[ctx.length] = '\0';
 
     // If we expect data to be encrypted and it was not previously verified, decrypt content
     if(gcmParser != NULL && !verified) {
         uint8_t* ptr = (uint8_t*) buf;
-        while(*ptr != 0x0D && *ptr != 0x0A) ptr++;
+        while(*ptr != 0x0D && *ptr != 0x0A && *ptr != '\0') ptr++;
         while(*ptr == 0x0D || *ptr == 0x0A) ptr++;
         uint16_t pos = ptr-buf;
+        if(pos >= crcPos) return DATA_PARSE_FAIL;
         DataParserContext gcmCtx = {
             DATA_TAG_GCM,
             crcPos - pos - 1,

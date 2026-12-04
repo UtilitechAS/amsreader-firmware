@@ -116,13 +116,22 @@ bool CloudConnector::init() {
                 http.end();
 
                 memset(clearBuffer, 0, CC_BUF_SIZE);
-                snprintf(clearBuffer, CC_BUF_SIZE, pub.c_str());
+                snprintf(clearBuffer, CC_BUF_SIZE, "%s", pub.c_str());
 
                 mbedtls_pk_context pk;
                 mbedtls_pk_init(&pk);
 
                 int error_code = 0;
                 if((error_code =  mbedtls_pk_parse_public_key(&pk, (unsigned char*) clearBuffer, strlen((const char*) clearBuffer)+1)) == 0){
+                    // One encrypted block must fit encryptedBuffer, and PKCS1 padding takes 11 bytes of it
+                    if(mbedtls_pk_get_type(&pk) != MBEDTLS_PK_RSA || mbedtls_pk_rsa(pk)->len > sizeof(encryptedBuffer) || mbedtls_pk_rsa(pk)->len <= 11) {
+                        mbedtls_pk_free(&pk);
+                        #if defined(AMS_REMOTE_DEBUG)
+                        if (debugger->isActive(RemoteDebug::ERROR))
+                        #endif
+                        debugger->printf_P(PSTR("(CloudConnector) Unsupported public key\n"));
+                        return false;
+                    }
                     rsa = mbedtls_pk_rsa(pk);
                     mbedtls_ctr_drbg_init(&ctr_drbg);
                     mbedtls_entropy_init(&entropy);
@@ -156,12 +165,12 @@ bool CloudConnector::init() {
                 #if defined(AMS_REMOTE_DEBUG)
                 if (debugger->isActive(RemoteDebug::ERROR))
                 #endif
-                debugger->printf(http.errorToString(status).c_str());
+                debugger->printf("%s", http.errorToString(status).c_str());
                 debugger->println();
                 #if defined(AMS_REMOTE_DEBUG)
                 if (debugger->isActive(RemoteDebug::DEBUG))
                 #endif
-                debugger->printf(http.getString().c_str());
+                debugger->printf("%s", http.getString().c_str());
 
                 http.end();
             }
@@ -329,6 +338,15 @@ void CloudConnector::update(AmsData& data, EnergyAccounting& ea) {
                         end,
                         i == pc.size()-1 ? "" : ","
                     );
+                    if(pos >= CC_BUF_SIZE - 32) {
+                        // Keep room for the closing brackets and crc, never send a truncated price message
+                        #if defined(AMS_REMOTE_DEBUG)
+                        if (debugger->isActive(RemoteDebug::WARNING))
+                        #endif
+                        debugger->printf_P(PSTR("(CloudConnector) Price modifiers do not fit in the message\n"));
+                        lastPriceConfig = now;
+                        return;
+                    }
                 }
             }
         }
@@ -544,6 +562,7 @@ void CloudConnector::update(AmsData& data, EnergyAccounting& ea) {
 
     int sendBytes = 0;
     for(int i = 0; i < pos; i += maxlen) {
+        if(stream == NULL && sendBytes + rsa->len > CC_BUF_SIZE) break; // httpBuffer is full
         int ret = mbedtls_rsa_pkcs1_encrypt(rsa, mbedtls_ctr_drbg_random, &ctr_drbg, MBEDTLS_RSA_PUBLIC, maxlen, (unsigned char*) (clearBuffer+i), encryptedBuffer);
         if(ret == 0) {
             if(stream != NULL) {
@@ -584,12 +603,12 @@ void CloudConnector::update(AmsData& data, EnergyAccounting& ea) {
             #if defined(AMS_REMOTE_DEBUG)
             if (debugger->isActive(RemoteDebug::ERROR))
             #endif
-            debugger->printf(http.errorToString(status).c_str());
+            debugger->printf("%s", http.errorToString(status).c_str());
             debugger->println();
             #if defined(AMS_REMOTE_DEBUG)
             if (debugger->isActive(RemoteDebug::DEBUG))
             #endif
-            debugger->printf(http.getString().c_str());
+            debugger->printf("%s", http.getString().c_str());
 
             http.end();
         }

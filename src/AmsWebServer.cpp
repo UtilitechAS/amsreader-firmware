@@ -28,6 +28,7 @@
 #include <esp_task_wdt.h>
 #include <esp_wifi.h>
 #include <esp32/clk.h>
+#include <lwip/sockets.h>
 #endif
 
 
@@ -245,8 +246,37 @@ void AmsWebServer::loop() {
 	}
 }
 
+// True when the request arrived on the device's own access point (setup mode or access point mode),
+// not over a station or Ethernet connection that may be up at the same time
+bool AmsWebServer::isAccessPointClient() {
+	if(WiFi.getMode() != WIFI_AP && WiFi.getMode() != WIFI_AP_STA)
+		return false;
+
+	#if defined(ESP32)
+	// The core listens on a dual-stack IPv6 socket and WiFiClient::localIP() misreads the IPv4-mapped address, so read it here
+	struct sockaddr_storage addr;
+	socklen_t len = sizeof(addr);
+	if(getsockname(server.client().fd(), (struct sockaddr*) &addr, &len) != 0)
+		return false;
+
+	uint32_t local = 0;
+	if(addr.ss_family == AF_INET) {
+		local = ((struct sockaddr_in*) &addr)->sin_addr.s_addr;
+	} else if(addr.ss_family == AF_INET6) {
+		static const uint8_t v4mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
+		uint8_t* a6 = ((struct sockaddr_in6*) &addr)->sin6_addr.s6_addr;
+		if(memcmp(a6, v4mapped, sizeof(v4mapped)) != 0)
+			return false;
+		memcpy(&local, a6 + 12, 4);
+	}
+	return local != 0 && local == (uint32_t) WiFi.softAPIP();
+	#else
+	return server.client().localIP() == WiFi.softAPIP();
+	#endif
+}
+
 bool AmsWebServer::checkSecurity(byte level, bool send401) {
-	bool access = WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA || webConfig.security < level;
+	bool access = webConfig.security < level || isAccessPointClient();
 	if(!access && webConfig.security >= level && server.hasHeader(HEADER_AUTHORIZATION)) {
 		String expectedAuth = String(webConfig.username) + ":" + String(webConfig.password);
 
@@ -1053,6 +1083,9 @@ void AmsWebServer::priceConfigJson() {
 }
 
 void AmsWebServer::translationsJson() {
+	if(!checkSecurity(2))
+		return;
+
 	if(!LittleFS.begin()) {
 		server.send_P(500, MIME_PLAIN, PSTR("500: Filesystem unavailable"));
 		return;
@@ -1064,6 +1097,17 @@ void AmsWebServer::translationsJson() {
 		if(config->getUiConfig(ui)) {
 			lang = String(ui.language);
 		}
+	}
+
+	// Only a short language code may become part of the file name
+	bool validLang = lang.length() <= 8;
+	for(uint8_t i = 0; validLang && i < lang.length(); i++) {
+		char c = lang.charAt(i);
+		validLang = isalnum(c) || c == '-' || c == '_';
+	}
+	if(!validLang) {
+		notFound();
+		return;
 	}
 
 	snprintf_P(buf, BUF_SIZE_COMMON, PSTR("/translations-%s.json"), lang.c_str());
@@ -1093,8 +1137,10 @@ void AmsWebServer::cloudkeyJson() {
 	if(!checkSecurity(1))
 		return;
 	#if defined(_CLOUDCONNECTOR_H)
-		if(cloud == NULL)
+		if(cloud == NULL) {
 			notFound();
+			return;
+		}
 
 		String seed = cloud->generateSeed();
 
@@ -1574,7 +1620,8 @@ void AmsWebServer::handleSave() {
 
 	if(server.hasArg(F("r")) && server.arg(F("r")) == F("true")) {
 		if(ps != NULL) {
-			uint8_t count = server.arg(F("rc")).toInt();
+			long rc = server.arg(F("rc")).toInt();
+			uint8_t count = rc < 0 ? 0 : rc > PRICE_CONFIG_MAX ? PRICE_CONFIG_MAX : rc;
 			for(uint8_t i = 0; i < count; i++) {
 				PriceConfig pc;
 				snprintf_P(buf, BUF_SIZE_COMMON, PSTR("rt%d"), i);
@@ -2124,6 +2171,9 @@ void AmsWebServer::tariffJson() {
 }
 
 void AmsWebServer::realtimeJson() {
+	if(!checkSecurity(2))
+		return;
+
 	if(rtp == NULL) {
 		server.send_P(500, MIME_PLAIN, PSTR("500: Not available"));
 		return;
@@ -2147,6 +2197,10 @@ void AmsWebServer::realtimeJson() {
 	if(size > rtp->getSize()) {
 		size = rtp->getSize();
 	}
+	// The whole response is built in the common buffer, which is 2048 bytes on ESP8266
+	if(size > REALTIME_MAX_REQUEST_SIZE) {
+		size = REALTIME_MAX_REQUEST_SIZE;
+	}
 	if(offset > rtp->getSize()) {
 		offset = rtp->getSize();
 	}
@@ -2154,6 +2208,9 @@ void AmsWebServer::realtimeJson() {
 	uint16_t pos = snprintf_P(buf, BUF_SIZE_COMMON, PSTR("{\"offset\":%d,\"size\":%d,\"total\":%d,\"data\":["), offset, size, rtp->getSize());
 	bool first = true;
 	for(uint16_t i = 0; i < size; i++) {
+		// Keep room for the longest value (",-2147483648") and the closing "]}". snprintf returns the
+		// length it wanted to write, so without this pos could pass the end of the buffer.
+		if(pos + 16 > BUF_SIZE_COMMON) break;
 		pos += snprintf_P(buf+pos, BUF_SIZE_COMMON-pos, PSTR("%s%d"), first ? "" : ",", rtp->getValue(offset+i));
 		first = false;
 		delay(1);
@@ -2623,6 +2680,9 @@ void AmsWebServer::configFileDownload() {
 }
 
 void AmsWebServer::configFilePost() {
+	if(!checkSecurity(1))
+		return;
+
 	snprintf_P(buf, BUF_SIZE_COMMON, RESPONSE_JSON,
 		"true",
 		"",

@@ -38,3 +38,37 @@ time_t decodeCosemDateTime(CosemDateTime timestamp) {
     }
     return t;
 }
+
+uint16_t cosemItemSize(const uint8_t* pos, const uint8_t* end) {
+    if(pos >= end) return 0;
+    uint16_t size;
+    switch(pos[0]) {
+        case CosemTypeArray:
+        case CosemTypeStructure:
+            size = 2;
+            break;
+        case CosemTypeOctetString:
+        case CosemTypeString:
+            if(pos + 1 >= end) return 0;
+            size = 2 + pos[1];
+            break;
+        case CosemTypeLongSigned:
+        case CosemTypeLongUnsigned:
+            size = 3;
+            break;
+        case CosemTypeDLongSigned:
+        case CosemTypeDLongUnsigned:
+            size = 5;
+            break;
+        case CosemTypeLong64Signed:
+        case CosemTypeLong64Unsigned:
+            size = 9;
+            break;
+        case CosemTypeNull:
+            size = 1;
+            break;
+        default:
+            size = 2;
+    }
+    return pos + size <= end ? size : 0;
+}

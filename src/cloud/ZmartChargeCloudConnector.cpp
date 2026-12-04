@@ -10,8 +10,8 @@
 void ZmartChargeCloudConnector::setup(const char* baseUrl, const char* token) {
     memset(this->baseUrl, 0, 64);
     memset(this->token, 0, 21);
-    strcpy(this->baseUrl, baseUrl);
-    strcpy(this->token, token);
+    strncpy(this->baseUrl, baseUrl, sizeof(this->baseUrl) - 1);
+    strncpy(this->token, token, sizeof(this->token) - 1);
 }
 
 bool ZmartChargeCloudConnector::isConfigChanged() {
@@ -84,10 +84,12 @@ void ZmartChargeCloudConnector::update(AmsData& data) {
                         String newBaseUrl = doc["Settings"]["ZmartChargeUrl"].as<String>();
                         if(newBaseUrl.startsWith("https:") && strncmp(newBaseUrl.c_str(), baseUrl, strlen(baseUrl)) != 0) {
                             newBaseUrl.replace("\\/", "/");
-                            if(debugger->isActive(RemoteDebug::INFO)) debugger->printf_P(PSTR("(ZmartCharge) Received new URL: %s\n"), newBaseUrl.c_str());
-                            memset(baseUrl, 0, 64);
-                            memcpy(baseUrl, newBaseUrl.c_str(), strlen(newBaseUrl.c_str()));
-                            configChanged = true;
+                            if(newBaseUrl.length() < sizeof(baseUrl)) {
+                                if(debugger->isActive(RemoteDebug::INFO)) debugger->printf_P(PSTR("(ZmartCharge) Received new URL: %s\n"), newBaseUrl.c_str());
+                                memset(baseUrl, 0, 64);
+                                memcpy(baseUrl, newBaseUrl.c_str(), strlen(newBaseUrl.c_str()));
+                                configChanged = true;
+                            }
                         }
                     }
                 }

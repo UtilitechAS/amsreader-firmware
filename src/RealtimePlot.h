@@ -11,6 +11,7 @@
 
 #define REALTIME_SAMPLE 10000
 #define REALTIME_SIZE 360
+#define REALTIME_MAX_REQUEST_SIZE 180 // Most samples returned by one realtime.json request
 
 class RealtimePlot {
 public:

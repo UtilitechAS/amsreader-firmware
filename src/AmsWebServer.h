@@ -132,6 +132,7 @@ private:
 	unsigned long wifiTestStarted = 0;
 	uint8_t wifiTestStatusCode = 0;
 
+	bool isAccessPointClient();
 	bool checkSecurity(byte level, bool send401 = true);
 
 	uint8_t computeServicesAggregate();

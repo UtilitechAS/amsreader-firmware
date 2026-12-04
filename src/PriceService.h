@@ -40,6 +40,10 @@
 #define PRICE_TYPE_PCT 0x02
 #define PRICE_TYPE_SUBTRACT 0x03
 
+// Maximum number of price modifiers. At the largest possible entry (about 210 bytes) the cloud
+// connector's price message for 16 modifiers is about 3.5 KB, inside its 4 KB buffer
+#define PRICE_CONFIG_MAX 16
+
 struct PriceConfig {
     char name[32];
     uint8_t direction;

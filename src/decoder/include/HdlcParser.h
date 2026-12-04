@@ -30,7 +30,8 @@ typedef struct HDLC3CtrlHcs {
 
 class HDLCParser {
 public:
-    int8_t parse(uint8_t *buf, DataParserContext &ctx);
+    // capacity is the number of bytes buf can hold for reassembled segments
+    int8_t parse(uint8_t *buf, DataParserContext &ctx, uint16_t capacity);
 
 private:
     uint8_t lastSequenceNumber = 0;

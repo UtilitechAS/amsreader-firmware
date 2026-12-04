@@ -11,6 +11,18 @@
 #include "Uptime.h"
 #include "hexutils.h"
 
+// Copies a string or octet string element into target as a C string, cut to
+// fit. Anything else gives an empty string.
+static uint8_t copyCosemString(CosemData* item, char* target, uint8_t size) {
+    uint8_t length = 0;
+    if(item->base.type == CosemTypeString || item->base.type == CosemTypeOctetString) {
+        length = item->str.length < size ? item->str.length : size - 1;
+        memcpy(target, item->str.data, length);
+    }
+    target[length] = 0;
+    return length;
+}
+
 #if defined(AMS_REMOTE_DEBUG)
 IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterConfig* meterConfig, DataParserContext &ctx, AmsData &state, RemoteDebug* debugger) {
 #else
@@ -19,6 +31,7 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
     double val;
     char str[64];
 
+    payloadLength = ctx.length;
     this->packageTimestamp = time(nullptr); // ctx.timestamp is mostly garbage, so we use current time as package timestamp
 
     val = getNumber(AMS_OBIS_ACTIVE_IMPORT, sizeof(AMS_OBIS_ACTIVE_IMPORT), ((char *) (d)));
@@ -27,8 +40,7 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
 
         char listId[32] = {};
         if(data->base.type == CosemTypeOctetString) { // Assuming first string is a list identifier
-            memcpy(str, data->oct.data, data->oct.length);
-            str[data->oct.length] = 0x00;
+            copyCosemString(data, str, sizeof(str));
             strncpy(listId, str, sizeof(listId) - 1);
         }
         
@@ -43,13 +55,11 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
                 listType = data->base.length == 0x12 ? 3 : 2;
 
                 data = getCosemDataAt(idx++, ((char *) (d)));
-                memcpy(str, data->oct.data, data->oct.length);
-                str[data->oct.length] = 0x00;
+                copyCosemString(data, str, sizeof(str));
                 strncpy(meterId, str, sizeof(meterId) - 1);
 
                 data = getCosemDataAt(idx++, ((char *) (d)));
-                memcpy(str, data->oct.data, data->oct.length);
-                str[data->oct.length] = 0x00;
+                copyCosemString(data, str, sizeof(str));
                 strncpy(meterModel, str, sizeof(meterModel) - 1);
 
                 data = getCosemDataAt(idx++, ((char *) (d)));
@@ -79,13 +89,11 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
                 listType = data->base.length == 0x0E ? 3 : 2;
 
                 data = getCosemDataAt(idx++, ((char *) (d)));
-                memcpy(str, data->oct.data, data->oct.length);
-                str[data->oct.length] = 0x00;
+                copyCosemString(data, str, sizeof(str));
                 strncpy(meterId, str, sizeof(meterId) - 1);
 
                 data = getCosemDataAt(idx++, ((char *) (d)));
-                memcpy(str, data->oct.data, data->oct.length);
-                str[data->oct.length] = 0x00;
+                copyCosemString(data, str, sizeof(str));
                 strncpy(meterModel, str, sizeof(meterModel) - 1);
 
                 data = getCosemDataAt(idx++, ((char *) (d)));
@@ -149,8 +157,7 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
 
                 // 96.1.3 Device ID 4
                 data = getCosemDataAt(idx++, ((char *) (d)));
-                memcpy(str, data->oct.data, data->oct.length);
-                str[data->oct.length] = 0x00;
+                copyCosemString(data, str, sizeof(str));
                 strncpy(meterId, str, sizeof(meterId) - 1);
 
                 // 1.7.0
@@ -232,8 +239,7 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
                     // both would flip the meter id (MQTT topic, HA entity) every frame.
                     data = getCosemDataAt(idx++, ((char *) (d)));
                     if(meterId[0] == '\0') {
-                        memcpy(str, data->oct.data, data->oct.length);
-                        str[data->oct.length] = 0x00;
+                        copyCosemString(data, str, sizeof(str));
                         strncpy(meterId, str, sizeof(meterId) - 1);
                     }
 
@@ -275,8 +281,7 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
 
                     // 96.1.2 Device ID 3
                     data = getCosemDataAt(idx++, ((char *) (d)));
-                    memcpy(str, data->oct.data, data->oct.length);
-                    str[data->oct.length] = 0x00;
+                    copyCosemString(data, str, sizeof(str));
                     strncpy(meterId, str, sizeof(meterId) - 1);
 
                     // 32.7.0
@@ -332,8 +337,7 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
                     
                     // 96.1.2 Device ID 3
                     data = getCosemDataAt(idx++, ((char *) (d)));
-                    memcpy(str, data->oct.data, data->oct.length);
-                    str[data->oct.length] = 0x00;
+                    copyCosemString(data, str, sizeof(str));
                     strncpy(meterId, str, sizeof(meterId) - 1);
 
                     // 1.7.0
@@ -378,8 +382,7 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
                     
                     // 96.1.3 Device ID 4
                     data = getCosemDataAt(idx++, ((char *) (d)));
-                    memcpy(str, data->oct.data, data->oct.length);
-                    str[data->oct.length] = 0x00;
+                    copyCosemString(data, str, sizeof(str));
                     strncpy(meterId, str, sizeof(meterId) - 1);
 
                     // 1.8.1
@@ -443,8 +446,7 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
                     
                     // 96.1.2 Device ID 3
                     data = getCosemDataAt(idx++, ((char *) (d)));
-                    memcpy(str, data->oct.data, data->oct.length);
-                    str[data->oct.length] = 0x00;
+                    copyCosemString(data, str, sizeof(str));
                     strncpy(meterId, str, sizeof(meterId) - 1);
 
                     // 1.7.0
@@ -527,8 +529,7 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
 
                 // 96.1.2 Device ID 3
                 data = getCosemDataAt(idx++, ((char *) (d)));
-                memcpy(str, data->oct.data, data->oct.length);
-                str[data->oct.length] = 0x00;
+                copyCosemString(data, str, sizeof(str));
                 strncpy(meterId, str, sizeof(meterId) - 1);
 
                 // 32.7.0
@@ -961,7 +962,7 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
                 }
 
                 uint8_t str_len = 0;
-                str_len = getString(AMS_OBIS_UNKNOWN_1, sizeof(AMS_OBIS_UNKNOWN_1), ((char *) (d)), str);
+                str_len = getString(AMS_OBIS_UNKNOWN_1, sizeof(AMS_OBIS_UNKNOWN_1), ((char *) (d)), str, sizeof(str));
                 if(str_len > 0) {
                     strncpy(meterId, str, sizeof(meterId) - 1);
                 }
@@ -999,7 +1000,7 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
                 listType = 3;
             } else {
                 uint8_t str_len = 0;
-                str_len = getString(AMS_OBIS_UNKNOWN_1, sizeof(AMS_OBIS_UNKNOWN_1), ((char *) (d)), str);
+                str_len = getString(AMS_OBIS_UNKNOWN_1, sizeof(AMS_OBIS_UNKNOWN_1), ((char *) (d)), str, sizeof(str));
                 if(str_len > 0) {
                     meterType = AmsTypeIskra;
                     strncpy(meterId, str, sizeof(meterId) - 1);
@@ -1037,7 +1038,7 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
         }
 
         uint8_t str_len = 0;
-        str_len = getString(AMS_OBIS_VERSION, sizeof(AMS_OBIS_VERSION), ((char *) (d)), str);
+        str_len = getString(AMS_OBIS_VERSION, sizeof(AMS_OBIS_VERSION), ((char *) (d)), str, sizeof(str));
         if(str_len > 0) {
             strncpy(listId, str, sizeof(listId) - 1);
         }
@@ -1132,21 +1133,21 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
             reactiveExportCounter = val / 1000.0;
         }
 
-        str_len = getString(AMS_OBIS_METER_MODEL, sizeof(AMS_OBIS_METER_MODEL), ((char *) (d)), str);
+        str_len = getString(AMS_OBIS_METER_MODEL, sizeof(AMS_OBIS_METER_MODEL), ((char *) (d)), str, sizeof(str));
         if(str_len > 0) {
             strncpy(meterModel, str, sizeof(meterModel) - 1);
         } else {
-            str_len = getString(AMS_OBIS_METER_MODEL_2, sizeof(AMS_OBIS_METER_MODEL_2), ((char *) (d)), str);
+            str_len = getString(AMS_OBIS_METER_MODEL_2, sizeof(AMS_OBIS_METER_MODEL_2), ((char *) (d)), str, sizeof(str));
             if(str_len > 0) {
                 strncpy(meterModel, str, sizeof(meterModel) - 1);
             }
         }
 
-        str_len = getString(AMS_OBIS_METER_ID, sizeof(AMS_OBIS_METER_ID), ((char *) (d)), str);
+        str_len = getString(AMS_OBIS_METER_ID, sizeof(AMS_OBIS_METER_ID), ((char *) (d)), str, sizeof(str));
         if(str_len > 0) {
             strncpy(meterId, str, sizeof(meterId) - 1);
         } else {
-            str_len = getString(AMS_OBIS_METER_ID_2, sizeof(AMS_OBIS_METER_ID_2), ((char *) (d)), str);
+            str_len = getString(AMS_OBIS_METER_ID_2, sizeof(AMS_OBIS_METER_ID_2), ((char *) (d)), str, sizeof(str));
             if(str_len > 0) {
                 strncpy(meterId, str, sizeof(meterId) - 1);
             }
@@ -1305,13 +1306,11 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
             if(mid != NULL) {
                 switch(mid->base.type) {
                     case CosemTypeString:
-                        memcpy(str, mid->oct.data, mid->oct.length);
-                        str[mid->oct.length] = 0x00;
+                        copyCosemString(mid, str, sizeof(str));
                         strncpy(meterId, str, sizeof(meterId) - 1);
                         break;
                     case CosemTypeOctetString:
-                        memcpy(str, mid->str.data, mid->str.length);
-                        str[mid->str.length] = 0x00;
+                        copyCosemString(mid, str, sizeof(str));
                         strncpy(meterId, str, sizeof(meterId) - 1);
                         break;
                 }
@@ -1393,45 +1392,14 @@ IEC6205675::IEC6205675(const char* d, Timezone* tz, uint8_t useMeterType, MeterC
 // Size in bytes of the COSEM element at pos, nested structures included.
 // Returns 0 if it would run past end.
 static uint16_t cosemElementSize(const uint8_t* pos, const uint8_t* end) {
-    if(pos >= end) return 0;
-    uint16_t size;
-    switch(pos[0]) {
-        case CosemTypeArray:
-        case CosemTypeStructure: {
-            if(pos + 1 >= end) return 0;
-            uint8_t count = pos[1];
-            size = 2;
-            for(uint8_t i = 0; i < count; i++) {
-                uint16_t s = cosemElementSize(pos + size, end);
-                if(s == 0) return 0;
-                size += s;
-            }
-            return size;
-        }
-        case CosemTypeOctetString:
-        case CosemTypeString:
-            if(pos + 1 >= end) return 0;
-            size = 2 + pos[1];
-            break;
-        case CosemTypeLongSigned:
-        case CosemTypeLongUnsigned:
-            size = 3;
-            break;
-        case CosemTypeDLongSigned:
-        case CosemTypeDLongUnsigned:
-            size = 5;
-            break;
-        case CosemTypeLong64Signed:
-        case CosemTypeLong64Unsigned:
-            size = 9;
-            break;
-        case CosemTypeNull:
-            size = 1;
-            break;
-        default:
-            size = 2;
+    uint16_t size = cosemItemSize(pos, end);
+    if(size == 0 || (pos[0] != CosemTypeArray && pos[0] != CosemTypeStructure)) return size;
+    for(uint8_t i = 0; i < pos[1]; i++) {
+        uint16_t s = cosemElementSize(pos + size, end);
+        if(s == 0) return 0;
+        size += s;
     }
-    return pos + size <= end ? size : 0;
+    return size;
 }
 
 CosemData* IEC6205675::getLastElement(const char* ptr, uint16_t length) {
@@ -1449,106 +1417,45 @@ CosemData* IEC6205675::getLastElement(const char* ptr, uint16_t length) {
     return cosemElementSize(pos, end) == 0 ? NULL : (CosemData*) pos;
 }
 
+// Elements past the end of the payload read as COSEM null, the way they did
+// when they were read from the zeroed receive buffer, so callers need no NULL
+// check. Large enough for any element type including AmsOctetTimestamp.
+static uint8_t cosemNull[16];
+
 CosemData* IEC6205675::getCosemDataAt(uint8_t index, const char* ptr) {
-    CosemData* item = (CosemData*) ptr;
-    int i = 0;
-    char* pos = (char*) ptr;
-    while(pos-ptr < 900) {
-        item = (CosemData*) pos;
-        if(i == index) return item;
-        switch(item->base.type) {
-            case CosemTypeArray:
-            case CosemTypeStructure:
-                pos += 2;
-                break;
-            case CosemTypeOctetString:
-            case CosemTypeString:
-                pos += 2 + item->base.length;
-                break;
-            case CosemTypeLongSigned:
-            case CosemTypeLongUnsigned:
-                pos += 3;
-                break;
-            case CosemTypeDLongSigned:
-            case CosemTypeDLongUnsigned:
-                pos += 5;
-                break;
-            case CosemTypeLong64Signed:
-            case CosemTypeLong64Unsigned:
-                pos += 9;
-                break;
-            case CosemTypeNull:
-                pos += 1;
-                break;
-            default:
-                pos += 2;
-        }
-        i++;
+    const uint8_t* pos = (const uint8_t*) ptr;
+    const uint8_t* end = pos + payloadLength;
+    for(int i = 0; ; i++) {
+        uint16_t size = cosemItemSize(pos, end);
+        if(size == 0) return (CosemData*) cosemNull;
+        if(i == index) return (CosemData*) pos;
+        pos += size;
     }
-    return NULL;
 }
 
 CosemData* IEC6205675::findObis(uint8_t* obis, int matchlength, const char* ptr) {
-    CosemData* item = (CosemData*) ptr;
+    const uint8_t* pos = (const uint8_t*) ptr;
+    const uint8_t* end = pos + payloadLength;
     int ret = 0;
-    char* pos = (char*) ptr;
-    while(pos-ptr < 900) {
-        item = (CosemData*) pos;
-        if(ret == 1) return item;
-        switch(item->base.type) {
-            case CosemTypeArray:
-            case CosemTypeStructure:
-                pos += 2;
-                break;
-            case CosemTypeOctetString: {
-                ret = 1;
-                uint8_t* found = item->oct.data;
-                int x = 6 - matchlength;
-                for(int i = x; i < 6; i++) {
-                    if(found[i] != obis[i-x]) ret = 0;
-                }
-            } // Fallthrough
-            case CosemTypeString: {
-                pos += 2 + item->base.length;
-                break;
+    while(true) {
+        uint16_t size = cosemItemSize(pos, end);
+        if(size == 0) return NULL;
+        if(ret == 1) return (CosemData*) pos;
+        if(pos[0] == CosemTypeOctetString && end - pos >= 8) {
+            ret = 1;
+            const uint8_t* found = pos + 2;
+            int x = 6 - matchlength;
+            for(int i = x; i < 6; i++) {
+                if(found[i] != obis[i-x]) ret = 0;
             }
-            case CosemTypeLongSigned:
-            case CosemTypeLongUnsigned:
-                pos += 3;
-                break;
-            case CosemTypeDLongSigned:
-            case CosemTypeDLongUnsigned:
-                pos += 5;
-                break;
-            case CosemTypeLong64Signed:
-            case CosemTypeLong64Unsigned:
-                pos += 9;
-                break;
-            case CosemTypeNull:
-                pos += 1;
-                break;
-            default:
-                pos += 2;
         }
+        pos += size;
     }
-    return NULL;
 }
 
-uint8_t IEC6205675::getString(uint8_t* obis, int matchlength, const char* ptr, char* target) {
+uint8_t IEC6205675::getString(uint8_t* obis, int matchlength, const char* ptr, char* target, uint8_t size) {
     CosemData* item = findObis(obis, matchlength, ptr);
-    if(item != NULL) {
-        switch(item->base.type) {
-            case CosemTypeString:
-                memcpy(target, item->str.data, item->str.length);
-                target[item->str.length] = 0;
-                return item->str.length;
-            case CosemTypeOctetString:
-                memcpy(target, item->oct.data, item->oct.length);
-                target[item->oct.length] = 0;
-                return item->oct.length;
-        }
-    }
-    return 0;
+    return item == NULL ? 0 : copyCosemString(item, target, size);
 }
 
 bool IEC6205675::hasScaler(CosemData* item) {

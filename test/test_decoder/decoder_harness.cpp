@@ -83,7 +83,7 @@ static void unmute_stdout() {}
 
 // Mirror of PassiveMeterCommunicator::unwrapData (sans debug/MQTT). Returns the
 // offset to the payload start (>=0) with ctx.type/length set, or <0 on failure.
-static int16_t unwrap(uint8_t* buf, DataParserContext& ctx, MeterConfig* cfg,
+static int16_t unwrap(uint8_t* buf, uint16_t capacity, DataParserContext& ctx, MeterConfig* cfg,
                       const uint8_t* enc_key, const uint8_t* auth_key,
                       bool* reachedGcm = NULL, bool stopAfterGcm = false) {
     HDLCParser hdlc;
@@ -116,9 +116,9 @@ static int16_t unwrap(uint8_t* buf, DataParserContext& ctx, MeterConfig* cfg,
             case DATA_TAG_HDLC:
                 hdlcStart = buf;
                 hdlcLen = (int16_t)((((buf[1] << 8) | buf[2]) & 0x7FF) + 2);
-                res = hdlc.parse(buf, ctx); if (ctx.length < 3) doRet = true; break;
+                res = hdlc.parse(buf, ctx, capacity - ret); if (ctx.length < 3) doRet = true; break;
             case DATA_TAG_MBUS: res = mbus.parse(buf, ctx); break;
-            case DATA_TAG_GBT:  res = gbt.parse(buf, ctx); break;
+            case DATA_TAG_GBT:  res = gbt.parse(buf, ctx, capacity - ret); break;
             case DATA_TAG_LLC:  res = llc.parse(buf, ctx); break;
             case DATA_TAG_GCM:
                 if (reachedGcm) *reachedGcm = true;
@@ -157,7 +157,8 @@ static int16_t unwrap(uint8_t* buf, DataParserContext& ctx, MeterConfig* cfg,
             continue;
         }
         if (tag == DATA_TAG_MBUS && res == DATA_PARSE_FINAL_SEGMENT) {
-            mbus.write(buf, ctx);     // assembles into buf, sets ctx.length
+            // assembles into buf, sets ctx.length
+            if (mbus.write(buf, ctx, capacity - ret) < 0) { delete gcm; delete dsmr; return DATA_PARSE_FAIL; }
             end = (int16_t)ctx.length;
             tag = *buf;               // continue parsing the assembled payload
             continue;
@@ -201,8 +202,17 @@ AmsData* harness_decode(uint8_t* buf, uint16_t len, MeterConfig* cfg,
     ctx.timestamp = 0;
     memset(ctx.system_title, 0, sizeof(ctx.system_title));
 
+    // Decode in a buffer of known size, as the firmware does in its receive
+    // buffer: reassembled segments are written back into it. Like the firmware,
+    // nothing from an earlier frame is left after this one.
+    static uint8_t work[4096];
+    if (len > sizeof(work)) return NULL;
+    memcpy(work, buf, len);
+    memset(work + len, 0, sizeof(work) - len);
+    buf = work;
+
     mute_stdout();
-    int16_t pos = unwrap(buf, ctx, cfg, enc_key, auth_key);
+    int16_t pos = unwrap(buf, sizeof(work), ctx, cfg, enc_key, auth_key);
     if (pos < 0) { unmute_stdout(); return NULL; }
 
     char* payload = ((char*)buf) + pos;
@@ -287,7 +297,7 @@ void harness_probe_fixture(const char* path, HarnessProbe* out) {
 
     bool reached = false;
     mute_stdout();
-    out->unwrap_result = unwrap(buf, ctx, NULL, zero, zero, &reached, /*stopAfterGcm=*/true);
+    out->unwrap_result = unwrap(buf, sizeof(buf), ctx, NULL, zero, zero, &reached, /*stopAfterGcm=*/true);
     unmute_stdout();
     out->reached_gcm = reached;
     memcpy(out->system_title, ctx.system_title, sizeof(out->system_title));

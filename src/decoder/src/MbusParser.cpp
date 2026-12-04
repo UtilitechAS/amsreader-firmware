@@ -79,7 +79,8 @@ int8_t MBUSParser::parse(uint8_t *d, DataParserContext &ctx) {
     return ptr-d;
 }
 
-uint16_t MBUSParser::write(const uint8_t* d, DataParserContext &ctx) {
+int8_t MBUSParser::write(const uint8_t* d, DataParserContext &ctx, uint16_t capacity) {
+    if(pos > capacity) return DATA_PARSE_FAIL;
     if(buf != NULL) {
         memcpy((uint8_t *) d, buf, pos);
         ctx.length = pos;

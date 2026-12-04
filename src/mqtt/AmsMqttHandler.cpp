@@ -284,8 +284,8 @@ void AmsMqttHandler::rebootDevice(uint8_t cause) {
 
 // Generic commands available to every payload handler. Accepts either a plain
 // payload ("reboot") or a JSON object ({"action":"reboot"}). Destructive actions
-// (reboot, factoryreset) require MqttConfig.allowDestructiveCommands; factoryreset
-// additionally requires "confirm":true.
+// (reboot, factoryreset, fwupgrade to an explicit "version") require
+// MqttConfig.allowDestructiveCommands; factoryreset additionally requires "confirm":true.
 bool AmsMqttHandler::handleCommand(String &topic, String &payload) {
 	if(strcmp(topic.c_str(), subTopic) != 0) return false;
 
@@ -305,6 +305,10 @@ bool AmsMqttHandler::handleCommand(String &topic, String &payload) {
 	}
 
 	if(strcmp_P(action, PSTR("fwupgrade")) == 0) {
+		if(version.length() > 0 && !mqttConfig.allowDestructiveCommands) {
+			debugger->printf_P(PSTR("Ignoring MQTT fwupgrade with version: destructive commands disabled\n"));
+			return true;
+		}
 		const char* target = version.length() > 0 ? version.c_str() : updater->getNextVersion();
 		if(strlen(target) > 0 && strcmp(target, FirmwareVersion::VersionString) != 0) {
 			updater->setTargetVersion(target);

@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include "crc.h"
 
-int8_t HDLCParser::parse(uint8_t *d, DataParserContext &ctx) {
+int8_t HDLCParser::parse(uint8_t *d, DataParserContext &ctx, uint16_t capacity) {
     int len;
 
     uint8_t* ptr;
@@ -37,17 +37,23 @@ int8_t HDLCParser::parse(uint8_t *d, DataParserContext &ctx) {
         if(f->fcs > 0 && ntohs(f->fcs) != crc16_x25(d + 1, len - sizeof *f - 1))
             return DATA_PARSE_FOOTER_CHECKSUM_ERROR;
 
+        // Address, control and HCS must end before the closing flag
+        uint8_t* end = d + len - 1;
+
         // Skip destination address, LSB marks last byte
-        while(((*ptr) & 0x01) == 0x00) {
+        while(ptr < end && ((*ptr) & 0x01) == 0x00) {
             ptr++;
         }
         ptr++;
 
         // Skip source address, LSB marks last byte
-        while(((*ptr) & 0x01) == 0x00) {
+        while(ptr < end && ((*ptr) & 0x01) == 0x00) {
             ptr++;
         }
         ptr++;
+
+        if(ptr + sizeof(HDLC3CtrlHcs) > end)
+            return DATA_PARSE_FAIL;
 
         HDLC3CtrlHcs* t3 = (HDLC3CtrlHcs*) (ptr);
 
@@ -76,6 +82,10 @@ int8_t HDLCParser::parse(uint8_t *d, DataParserContext &ctx) {
                 ctx.length -= 3;
             }
 
+            if(pos + ctx.length > 1024) {
+                lastSequenceNumber = 0;
+                return DATA_PARSE_FAIL;
+            }
             memcpy(buf + pos, ptr, ctx.length);
             pos += ctx.length;
 
@@ -90,6 +100,7 @@ int8_t HDLCParser::parse(uint8_t *d, DataParserContext &ctx) {
                 ctx.length -= 3;
             }
 
+            if(pos + ctx.length > 1024 || pos + ctx.length > capacity) return DATA_PARSE_FAIL;
             memcpy(buf + pos, ptr, ctx.length);
             pos += ctx.length;
 

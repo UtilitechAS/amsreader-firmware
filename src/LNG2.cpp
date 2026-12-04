@@ -9,7 +9,7 @@
 
 LNG2::LNG2(AmsData& meterState, const char* payload, uint8_t useMeterType, MeterConfig* meterConfig, DataParserContext &ctx) {
     CosemBasic* h = (CosemBasic*) payload;
-    if(h->length == 0x0e) {
+    if(h->length == 0x0e && ctx.length >= sizeof(Lng2Data_3p_0e)) {
         apply(meterState);
         meterType = AmsTypeLandisGyr;
         this->packageTimestamp = ctx.timestamp;
@@ -29,13 +29,14 @@ LNG2::LNG2(AmsData& meterState, const char* payload, uint8_t useMeterType, Meter
         this->activeExportCounter = ntohl(d->accumulatedExport.data) / 1000.0;
 
         char str[64];
-        uint8_t str_len = getString((CosemData*) &d->meterId, str);
+        uint16_t available = ctx.length - sizeof(*d);
+        uint8_t str_len = getString((CosemData*) &d->meterId, str, available < sizeof(str) ? available : sizeof(str) - 1);
         if(str_len > 0) {
             strncpy(this->meterId, str, sizeof(this->meterId) - 1);
         }
         listType = 3;
         lastUpdateMillis = millis64();
-    } else if(h->length == 0x0b) {
+    } else if(h->length == 0x0b && ctx.length >= sizeof(Lng2Data_3p_0b)) {
         apply(meterState);
         meterType = AmsTypeLandisGyr;
         this->packageTimestamp = ctx.timestamp;
@@ -55,7 +56,8 @@ LNG2::LNG2(AmsData& meterState, const char* payload, uint8_t useMeterType, Meter
         this->activeExportCounter = ntohl(d->accumulatedExport.data) / 1000.0;
 
         char str[64];
-        uint8_t str_len = getString((CosemData*) &d->meterId, str);
+        uint16_t available = ctx.length - sizeof(*d);
+        uint8_t str_len = getString((CosemData*) &d->meterId, str, available < sizeof(str) ? available : sizeof(str) - 1);
         if(str_len > 0) {
             strncpy(this->meterId, str, sizeof(this->meterId) - 1);
         }
@@ -64,16 +66,14 @@ LNG2::LNG2(AmsData& meterState, const char* payload, uint8_t useMeterType, Meter
     }
 }
 
-uint8_t LNG2::getString(CosemData* item, char* target) {
+uint8_t LNG2::getString(CosemData* item, char* target, uint8_t maxLength) {
+    uint8_t length = item->str.length < maxLength ? item->str.length : maxLength;
     switch(item->base.type) {
         case CosemTypeString:
-            memcpy(target, item->str.data, item->str.length);
-            target[item->str.length] = 0;
-            return item->str.length;
         case CosemTypeOctetString:
-            memcpy(target, item->oct.data, item->oct.length);
-            target[item->oct.length] = 0;
-            return item->oct.length;
+            memcpy(target, item->str.data, length);
+            target[length] = 0;
+            return length;
     }
     return 0;
 

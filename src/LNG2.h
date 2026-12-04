@@ -50,7 +50,7 @@ public:
     LNG2(AmsData& meterState, const char* payload, uint8_t useMeterType, MeterConfig* meterConfig, DataParserContext &ctx);
 
 private:
-    uint8_t getString(CosemData* item, char* target);
+    uint8_t getString(CosemData* item, char* target, uint8_t maxLength);
 
 };
 

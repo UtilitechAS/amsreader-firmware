@@ -243,6 +243,9 @@ AmsData* PassiveMeterCommunicator::getData(AmsData& meterState) {
     
     AmsData* data = NULL;
 	char* payload = ((char *) (hanBuffer)) + pos;
+	// M-Bus framing is not subtracted from ctx.length, so keep the decoders
+	// from reading past the receive buffer
+	if(pos + ctx.length > hanBufferSize) ctx.length = hanBufferSize - pos;
 	if(maxDetectedPayloadSize < pos) maxDetectedPayloadSize = pos;
 	if(ctx.type == DATA_TAG_DLMS) {
         queueDebugFrame((uint8_t*) payload, ctx.length);
@@ -376,7 +379,7 @@ int16_t PassiveMeterCommunicator::unwrapData(uint8_t *buf, DataParserContext &co
 		switch(tag) {
 			case DATA_TAG_HDLC:
 				if(hdlcParser == NULL) hdlcParser = new HDLCParser();
-				res = hdlcParser->parse(buf, context);
+				res = hdlcParser->parse(buf, context, end);
 				if(context.length < 3) doRet = true;
 				break;
 			case DATA_TAG_MBUS:
@@ -385,7 +388,7 @@ int16_t PassiveMeterCommunicator::unwrapData(uint8_t *buf, DataParserContext &co
 				break;
 			case DATA_TAG_GBT:
 				if(gbtParser == NULL) gbtParser = new GBTParser();
-				res = gbtParser->parse(buf, context);
+				res = gbtParser->parse(buf, context, end);
 				break;
 			case DATA_TAG_GCM:
 				if(gcmParser == NULL) gcmParser = new GCMParser(meterConfig.encryptionKey, meterConfig.authenticationKey);
@@ -513,7 +516,7 @@ int16_t PassiveMeterCommunicator::unwrapData(uint8_t *buf, DataParserContext &co
 		debugPrint(buf, 0, curLen, debugger);
 		if(res == DATA_PARSE_FINAL_SEGMENT) {
 			if(tag == DATA_TAG_MBUS) {
-				res = mbusParser->write(buf, context);
+				res = mbusParser->write(buf, context, end);
 			}
 		}
 

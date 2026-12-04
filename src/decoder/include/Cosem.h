@@ -99,4 +99,8 @@ typedef union {
 
 time_t decodeCosemDateTime(CosemDateTime timestamp);
 
+// Size in bytes of the COSEM element at pos, counting only the 2 byte header of
+// an array or structure. Returns 0 if it would run past end.
+uint16_t cosemItemSize(const uint8_t* pos, const uint8_t* end);
+
 #endif

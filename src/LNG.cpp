@@ -11,13 +11,14 @@
 
 LNG::LNG(AmsData& meterState, const char* payload, uint8_t useMeterType, MeterConfig* meterConfig, DataParserContext &ctx) {
     LngHeader* h = (LngHeader*) payload;
-    if(h->tag == CosemTypeStructure && h->arrayTag == CosemTypeArray) {
+    if(h->tag == CosemTypeStructure && h->arrayTag == CosemTypeArray && ctx.length >= sizeof(LngHeader) + 18*h->arrayLength) {
         apply(meterState);
         meterType = AmsTypeLandisGyr;
         this->packageTimestamp = ctx.timestamp;
 
         uint8_t* ptr = (uint8_t*) &h[1];
         uint8_t* data = ptr + (18*h->arrayLength); // Skip descriptors
+        uint8_t* end = (uint8_t*) payload + ctx.length;
 
         uint64_t o170 = 0, o270 = 0;
         uint64_t o180 = 0, o280 = 0;
@@ -32,6 +33,7 @@ LNG::LNG(AmsData& meterState, const char* payload, uint8_t useMeterType, MeterCo
             descriptor = (LngObisDescriptor*) ptr;
 
             CosemData* item = (CosemData*) data;
+            if(cosemItemSize(data, end) == 0) break;
             if(descriptor->obis[3] == 7) {
                 if(descriptor->obis[4] == 0) {
                     if(descriptor->obis[2] > 1) {
@@ -204,7 +206,7 @@ LNG::LNG(AmsData& meterState, const char* payload, uint8_t useMeterType, MeterCo
                             break;
                     }
                 }
-            } else if(descriptor->obis[2] == 96) {
+            } else if(descriptor->obis[2] == 96 && item->base.type == CosemTypeOctetString) {
                 if(descriptor->obis[3] == 1) {
                     if(descriptor->obis[4] == 0) {
                         char str[item->oct.length+1];

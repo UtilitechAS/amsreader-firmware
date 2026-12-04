@@ -19,6 +19,8 @@
 #endif
 #endif
 #include <string.h>
+#include <memory>
+#include <new>
 
 GCMParser::GCMParser(uint8_t *encryption_key, uint8_t *authentication_key) {
     memcpy(this->encryption_key, encryption_key, 16);
@@ -139,8 +141,13 @@ int8_t GCMParser::parse(uint8_t *d, DataParserContext &ctx, bool hastag) {
             return GCM_AUTH_FAILED;
         }
     #elif defined(ESP32)
-        uint8_t cipher_text[len - authkeylen - 5];
-        memcpy(cipher_text, ptr, len - authkeylen - 5);
+        // On the heap: the frame can be larger than the loop task's stack, and
+        // mbedTLS does not decrypt in place
+        uint32_t cipher_len = len - authkeylen - 5;
+        std::unique_ptr<uint8_t[]> cipher_buf(new (std::nothrow) uint8_t[cipher_len]);
+        uint8_t* cipher_text = cipher_buf.get();
+        if(cipher_text == NULL) return GCM_DECRYPT_FAILED;
+        memcpy(cipher_text, ptr, cipher_len);
 
         mbedtls_gcm_context m_ctx;
         mbedtls_gcm_init(&m_ctx);
@@ -149,7 +156,7 @@ int8_t GCMParser::parse(uint8_t *d, DataParserContext &ctx, bool hastag) {
             return GCM_ENCRYPTION_KEY_FAILED;
         }
         if (authenticate) {
-            success = mbedtls_gcm_auth_decrypt(&m_ctx, sizeof(cipher_text), initialization_vector, sizeof(initialization_vector),
+            success = mbedtls_gcm_auth_decrypt(&m_ctx, cipher_len, initialization_vector, sizeof(initialization_vector),
                 additional_authenticated_data, aadlen, authentication_tag, authkeylen,
                 cipher_text, (unsigned char*)(ptr));
             if (authkeylen > 0 && success == MBEDTLS_ERR_GCM_AUTH_FAILED) {
@@ -165,7 +172,7 @@ int8_t GCMParser::parse(uint8_t *d, DataParserContext &ctx, bool hastag) {
                 mbedtls_gcm_free(&m_ctx);
                 return GCM_DECRYPT_FAILED;
             }
-            success = mbedtls_gcm_update(&m_ctx, sizeof(cipher_text), cipher_text, (unsigned char*)(ptr));
+            success = mbedtls_gcm_update(&m_ctx, cipher_len, cipher_text, (unsigned char*)(ptr));
             if (0 != success) {
                 mbedtls_gcm_free(&m_ctx);
                 return GCM_DECRYPT_FAILED;
@@ -174,8 +181,13 @@ int8_t GCMParser::parse(uint8_t *d, DataParserContext &ctx, bool hastag) {
         mbedtls_gcm_free(&m_ctx);
     #elif defined(NATIVE_TEST) && defined(HAVE_MBEDTLS)
         // Native host tests with system mbedTLS (3.x API).
-        uint8_t cipher_text[len - authkeylen - 5];
-        memcpy(cipher_text, ptr, len - authkeylen - 5);
+        // On the heap: the frame can be larger than the loop task's stack, and
+        // mbedTLS does not decrypt in place
+        uint32_t cipher_len = len - authkeylen - 5;
+        std::unique_ptr<uint8_t[]> cipher_buf(new (std::nothrow) uint8_t[cipher_len]);
+        uint8_t* cipher_text = cipher_buf.get();
+        if(cipher_text == NULL) return GCM_DECRYPT_FAILED;
+        memcpy(cipher_text, ptr, cipher_len);
 
         mbedtls_gcm_context m_ctx;
         mbedtls_gcm_init(&m_ctx);
@@ -184,7 +196,7 @@ int8_t GCMParser::parse(uint8_t *d, DataParserContext &ctx, bool hastag) {
             return GCM_ENCRYPTION_KEY_FAILED;
         }
         if (authenticate) {
-            int rc = mbedtls_gcm_auth_decrypt(&m_ctx, sizeof(cipher_text),
+            int rc = mbedtls_gcm_auth_decrypt(&m_ctx, cipher_len,
                 initialization_vector, sizeof(initialization_vector),
                 additional_authenticated_data, aadlen,
                 authentication_tag, authkeylen,
@@ -201,15 +213,15 @@ int8_t GCMParser::parse(uint8_t *d, DataParserContext &ctx, bool hastag) {
             size_t olen = 0;
             if (mbedtls_gcm_starts(&m_ctx, MBEDTLS_GCM_DECRYPT,
                     initialization_vector, sizeof(initialization_vector)) != 0 ||
-                mbedtls_gcm_update(&m_ctx, cipher_text, sizeof(cipher_text),
-                    (unsigned char*)(ptr), sizeof(cipher_text), &olen) != 0) {
+                mbedtls_gcm_update(&m_ctx, cipher_text, cipher_len,
+                    (unsigned char*)(ptr), cipher_len, &olen) != 0) {
                 mbedtls_gcm_free(&m_ctx);
                 return GCM_DECRYPT_FAILED;
             }
         #else   // mbedTLS 2.x (e.g. Ubuntu libmbedtls-dev) — older API
             if (mbedtls_gcm_starts(&m_ctx, MBEDTLS_GCM_DECRYPT,
                     initialization_vector, sizeof(initialization_vector), NULL, 0) != 0 ||
-                mbedtls_gcm_update(&m_ctx, sizeof(cipher_text),
+                mbedtls_gcm_update(&m_ctx, cipher_len,
                     cipher_text, (unsigned char*)(ptr)) != 0) {
                 mbedtls_gcm_free(&m_ctx);
                 return GCM_DECRYPT_FAILED;

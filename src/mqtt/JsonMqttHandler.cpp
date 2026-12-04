@@ -564,7 +564,7 @@ void JsonMqttHandler::onMessage(String &topic, String &payload) {
             } else {
                 JsonObject obj = doc.as<JsonObject>();
                 if(obj.containsKey(F("action"))) {
-                    const char* action = obj[F("action")];
+                    const char* action = obj[F("action")] | "";
                     #if defined(ESP32)
                     if(strcmp_P(action, PSTR("getconfig")) == 0) {
                         char pubTopic[192];
@@ -573,6 +573,10 @@ void JsonMqttHandler::onMessage(String &topic, String &payload) {
                         bool ret = mqtt.publish(pubTopic, json);
                         loop();
                     } else if(strcmp_P(action, PSTR("setconfig")) == 0 && obj.containsKey(F("config"))) {
+                        if(!mqttConfig.allowDestructiveCommands) {
+                            debugger->printf_P(PSTR("Ignoring MQTT setconfig: destructive commands disabled\n"));
+                            return;
+                        }
                         JsonObject configObj = obj[F("config")];
                         handleConfigMessage(configObj);
                         if(config->save()) { // Persist to flash so changes survive a reboot
@@ -606,13 +610,13 @@ void JsonMqttHandler::handleConfigMessage(JsonObject& configObj) {
         if(generalObj.containsKey(F("t"))) {
             NtpConfig ntpConfig;
             config->getNtpConfig(ntpConfig);
-            strlcpy(ntpConfig.timezone, generalObj[F("t")], sizeof(ntpConfig.timezone));
+            strlcpy(ntpConfig.timezone, generalObj[F("t")] | "", sizeof(ntpConfig.timezone));
             config->setNtpConfig(ntpConfig);
         }
         if(generalObj.containsKey(F("h"))) {
             NetworkConfig networkConfig;
             config->getNetworkConfig(networkConfig);
-            strlcpy(networkConfig.hostname, generalObj[F("h")], sizeof(networkConfig.hostname));
+            strlcpy(networkConfig.hostname, generalObj[F("h")] | "", sizeof(networkConfig.hostname));
             config->setNetworkConfig(networkConfig);
         }
 
@@ -623,15 +627,15 @@ void JsonMqttHandler::handleConfigMessage(JsonObject& configObj) {
         }
         if(webConfig.security > 0) {
             if(generalObj.containsKey(F("u"))) {
-                strlcpy(webConfig.username, generalObj[F("u")], sizeof(webConfig.username));
+                strlcpy(webConfig.username, generalObj[F("u")] | "", sizeof(webConfig.username));
             }
             // Check if password is provided and that it is not empty and is not equal *** (which is used in the UI to indicate that the password is set but not shown)
-            if(generalObj.containsKey(F("p")) && strlen(generalObj[F("p")]) > 0 && strcmp(generalObj[F("p")], "***") != 0) {
-                strlcpy(webConfig.password, generalObj[F("p")], sizeof(webConfig.password));
+            if(generalObj.containsKey(F("p")) && strlen(generalObj[F("p")] | "") > 0 && strcmp(generalObj[F("p")] | "", "***") != 0) {
+                strlcpy(webConfig.password, generalObj[F("p")] | "", sizeof(webConfig.password));
             }
         }
         if(generalObj.containsKey(F("c"))) {
-            strlcpy(webConfig.context, generalObj[F("c")], sizeof(webConfig.context));
+            strlcpy(webConfig.context, generalObj[F("c")] | "", sizeof(webConfig.context));
         }
         config->setWebConfig(webConfig);
     }
@@ -730,27 +734,27 @@ void JsonMqttHandler::handleConfigMessage(JsonObject& configObj) {
             newConfig.mode = networkObj[F("c")];
         }
         if(networkObj.containsKey(F("m"))) {
-            if(strcmp_P(networkObj[F("m")], PSTR("dhcp")) == 0) {
+            if(strcmp_P(networkObj[F("m")] | "", PSTR("dhcp")) == 0) {
                 newConfig.mode = 1;
-            } else if(strcmp_P(networkObj[F("m")], PSTR("static")) == 0) {
+            } else if(strcmp_P(networkObj[F("m")] | "", PSTR("static")) == 0) {
                 newConfig.mode = 2;
             }
         }
 
         if(networkObj.containsKey(F("i"))) {
-            strlcpy(newConfig.ip, networkObj[F("i")], sizeof(newConfig.ip));
+            strlcpy(newConfig.ip, networkObj[F("i")] | "", sizeof(newConfig.ip));
         }
         if(networkObj.containsKey(F("s"))) {
-            strlcpy(newConfig.subnet, networkObj[F("s")], sizeof(newConfig.subnet));
+            strlcpy(newConfig.subnet, networkObj[F("s")] | "", sizeof(newConfig.subnet));
         }
         if(networkObj.containsKey(F("g"))) {
-            strlcpy(newConfig.gateway, networkObj[F("g")], sizeof(newConfig.gateway));
+            strlcpy(newConfig.gateway, networkObj[F("g")] | "", sizeof(newConfig.gateway));
         }
         if(networkObj.containsKey(F("d1"))) {
-            strlcpy(newConfig.dns1, networkObj[F("d1")], sizeof(newConfig.dns1));
+            strlcpy(newConfig.dns1, networkObj[F("d1")] | "", sizeof(newConfig.dns1));
         }
         if(networkObj.containsKey(F("d2"))) {
-            strlcpy(newConfig.dns2, networkObj[F("d2")], sizeof(newConfig.dns2));
+            strlcpy(newConfig.dns2, networkObj[F("d2")] | "", sizeof(newConfig.dns2));
         }
         if(networkObj.containsKey(F("d"))) {
             newConfig.mdns = networkObj[F("d")];
@@ -763,7 +767,7 @@ void JsonMqttHandler::handleConfigMessage(JsonObject& configObj) {
         NtpConfig ntpConfig;
         config->getNtpConfig(ntpConfig);
         if(networkObj.containsKey(F("n1"))) {
-            strlcpy(ntpConfig.server, networkObj[F("n1")], sizeof(ntpConfig.server));
+            strlcpy(ntpConfig.server, networkObj[F("n1")] | "", sizeof(ntpConfig.server));
             config->setNtpConfig(ntpConfig);
         }
         config->getNtpConfig(ntpConfig);
@@ -777,11 +781,11 @@ void JsonMqttHandler::handleConfigMessage(JsonObject& configObj) {
         if(newConfig.mode == 1 || newConfig.mode == 2) {
             JsonObject wifiObj = configObj[F("w")];
             if(wifiObj.containsKey(F("s"))) {
-                strlcpy(newConfig.ssid, wifiObj[F("s")], sizeof(newConfig.ssid));
+                strlcpy(newConfig.ssid, wifiObj[F("s")] | "", sizeof(newConfig.ssid));
             }
             // Check if PSK is provided and that it is not empty and is not equal *** (which is used in the UI to indicate that the password is set but not shown)
-            if(wifiObj.containsKey(F("p")) && strlen(wifiObj[F("p")]) > 0 && strcmp(wifiObj[F("p")], "***") != 0) {
-                strlcpy(newConfig.psk, wifiObj[F("p")], sizeof(newConfig.psk));
+            if(wifiObj.containsKey(F("p")) && strlen(wifiObj[F("p")] | "") > 0 && strcmp(wifiObj[F("p")] | "", "***") != 0) {
+                strlcpy(newConfig.psk, wifiObj[F("p")] | "", sizeof(newConfig.psk));
             }
             if(wifiObj.containsKey(F("w"))) {
                 newConfig.power = wifiObj[F("w")];
@@ -805,20 +809,20 @@ void JsonMqttHandler::handleConfigMessage(JsonObject& configObj) {
             newConfig.port = mqttObj[F("p")];
         }
         if(mqttObj.containsKey(F("u"))) {
-            strlcpy(newConfig.username, mqttObj[F("u")], sizeof(newConfig.username));
+            strlcpy(newConfig.username, mqttObj[F("u")] | "", sizeof(newConfig.username));
         }
         // Check if password is provided and that it is not empty and is not equal *** (which is used in the UI to indicate that the password is set but not shown)
-        if(mqttObj.containsKey(F("a")) && strlen(mqttObj[F("a")]) > 0 && strcmp(mqttObj[F("a")], "***") != 0) {
-            strlcpy(newConfig.password, mqttObj[F("a")], sizeof(newConfig.password));
+        if(mqttObj.containsKey(F("a")) && strlen(mqttObj[F("a")] | "") > 0 && strcmp(mqttObj[F("a")] | "", "***") != 0) {
+            strlcpy(newConfig.password, mqttObj[F("a")] | "", sizeof(newConfig.password));
         }
         if(mqttObj.containsKey(F("c"))) {
-            strlcpy(newConfig.clientId, mqttObj[F("c")], sizeof(newConfig.clientId));
+            strlcpy(newConfig.clientId, mqttObj[F("c")] | "", sizeof(newConfig.clientId));
         }
         if(mqttObj.containsKey(F("b"))) {
-            strlcpy(newConfig.publishTopic, mqttObj[F("b")], sizeof(newConfig.publishTopic));
+            strlcpy(newConfig.publishTopic, mqttObj[F("b")] | "", sizeof(newConfig.publishTopic));
         }
         if(mqttObj.containsKey(F("r"))) {
-            strlcpy(newConfig.subscribeTopic, mqttObj[F("r")], sizeof(newConfig.subscribeTopic));
+            strlcpy(newConfig.subscribeTopic, mqttObj[F("r")] | "", sizeof(newConfig.subscribeTopic));
         }
         if(mqttObj.containsKey(F("m"))) {
             newConfig.payloadFormat = mqttObj[F("m")];
@@ -838,9 +842,7 @@ void JsonMqttHandler::handleConfigMessage(JsonObject& configObj) {
         if(mqttObj.containsKey(F("e"))) {
             newConfig.rebootMinutes = mqttObj[F("e")];
         }
-        if(mqttObj.containsKey(F("dc"))) {
-            newConfig.allowDestructiveCommands = mqttObj[F("dc")];
-        }
+        // "dc" (allowDestructiveCommands) is deliberately not read: it can only be changed from the web UI
         config->setMqttConfig(newConfig);
 
         if(newConfig.payloadFormat == 3) { // Domiticz
@@ -871,13 +873,13 @@ void JsonMqttHandler::handleConfigMessage(JsonObject& configObj) {
                 HomeAssistantConfig haConfig;
                 config->getHomeAssistantConfig(haConfig);
                 if(haObj.containsKey(F("t"))) {
-                    strlcpy(haConfig.discoveryPrefix, haObj[F("t")], sizeof(haConfig.discoveryPrefix));
+                    strlcpy(haConfig.discoveryPrefix, haObj[F("t")] | "", sizeof(haConfig.discoveryPrefix));
                 }
                 if(haObj.containsKey(F("h"))) {
-                    strlcpy(haConfig.discoveryHostname, haObj[F("h")], sizeof(haConfig.discoveryHostname));
+                    strlcpy(haConfig.discoveryHostname, haObj[F("h")] | "", sizeof(haConfig.discoveryHostname));
                 }
                 if(haObj.containsKey(F("n"))) {
-                    strlcpy(haConfig.discoveryNameTag, haObj[F("n")], sizeof(haConfig.discoveryNameTag));
+                    strlcpy(haConfig.discoveryNameTag, haObj[F("n")] | "", sizeof(haConfig.discoveryNameTag));
                 }
                 config->setHomeAssistantConfig(haConfig);
             }
@@ -893,10 +895,10 @@ void JsonMqttHandler::handleConfigMessage(JsonObject& configObj) {
             newConfig.enabled = priceServiceObj[F("e")];
         }
         if(priceServiceObj.containsKey(F("r"))) {
-            strlcpy(newConfig.area, priceServiceObj[F("r")], sizeof(newConfig.area));
+            strlcpy(newConfig.area, priceServiceObj[F("r")] | "", sizeof(newConfig.area));
         }
         if(priceServiceObj.containsKey(F("c"))) {
-            strlcpy(newConfig.currency, priceServiceObj[F("c")], sizeof(newConfig.currency));
+            strlcpy(newConfig.currency, priceServiceObj[F("c")] | "", sizeof(newConfig.currency));
         }
         if(priceServiceObj.containsKey(F("m"))) {
             newConfig.resolutionInMinutes = priceServiceObj[F("m")];
@@ -914,7 +916,7 @@ void JsonMqttHandler::handleConfigMessage(JsonObject& configObj) {
         }
         if(thresholdObj.containsKey(F("t"))) {
             JsonArray thresholdsArray = thresholdObj[F("t")].as<JsonArray>();
-            for(size_t i = 0; i < thresholdsArray.size(); i++) {
+            for(size_t i = 0; i < thresholdsArray.size() && i < sizeof(newConfig.thresholds) / sizeof(newConfig.thresholds[0]); i++) {
                 newConfig.thresholds[i] = thresholdsArray[i];
             }
         }
@@ -964,10 +966,10 @@ void JsonMqttHandler::handleConfigMessage(JsonObject& configObj) {
             config->getZmartChargeConfig(zmartConfig);
             zmartConfig.enabled = cloudObj[F("ze")];
             if(cloudObj.containsKey(F("zt"))) {
-                strlcpy(zmartConfig.token, cloudObj[F("zt")], sizeof(zmartConfig.token));
+                strlcpy(zmartConfig.token, cloudObj[F("zt")] | "", sizeof(zmartConfig.token));
             }
             if(cloudObj.containsKey(F("zu"))) {
-                strlcpy(zmartConfig.baseUrl, cloudObj[F("zu")], sizeof(zmartConfig.baseUrl));
+                strlcpy(zmartConfig.baseUrl, cloudObj[F("zu")] | "", sizeof(zmartConfig.baseUrl));
             }
             config->setZmartChargeConfig(zmartConfig);
         }
@@ -1024,7 +1026,7 @@ void JsonMqttHandler::handleConfigMessage(JsonObject& configObj) {
             newConfig.darkMode = uiObj[F("k")];
         }
         if(uiObj.containsKey(F("lang"))) {
-            strlcpy(newConfig.language, uiObj[F("lang")], sizeof(newConfig.language));
+            strlcpy(newConfig.language, uiObj[F("lang")] | "", sizeof(newConfig.language));
         }
         config->setUiConfig(newConfig);
     }
@@ -1047,7 +1049,7 @@ void JsonMqttHandler::handleConfigMessage(JsonObject& configObj) {
             sysConfig.dataCollectionConsent = sysObj[F("d")];
         }
         if(sysObj.containsKey(F("o"))) {
-            strlcpy(sysConfig.country, sysObj[F("o")], sizeof(sysConfig.country));
+            strlcpy(sysConfig.country, sysObj[F("o")] | "", sizeof(sysConfig.country));
         }
         if(sysObj.containsKey(F("c"))) {
             sysConfig.firmwareChannel = sysObj[F("c")];

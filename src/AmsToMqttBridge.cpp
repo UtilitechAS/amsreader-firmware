@@ -860,7 +860,7 @@ void loop() {
 					if(config.getZmartChargeConfig(zcc)) {
 						const char* newBaseUrl = zcloud->getBaseUrl();
 						memset(zcc.baseUrl, 0, 64);
-						memcpy(zcc.baseUrl, newBaseUrl, strlen(newBaseUrl));
+						strncpy(zcc.baseUrl, newBaseUrl, sizeof(zcc.baseUrl) - 1);
 						config.setZmartChargeConfig(zcc);
 						config.ackZmartChargeConfig();
 					}
@@ -1323,6 +1323,35 @@ void handleMeterConfig() {
 	}
 }
 
+#define TRANSLATION_MAX_SIZE 65536 // Translation files are about 15 kB
+
+// Passes at most limit bytes on to the file. A longer body makes write() fail, which stops writeToStream().
+class BoundedFileWriter : public Stream {
+public:
+	BoundedFileWriter(File& file, size_t limit) : file(file), remaining(limit) {}
+	size_t write(uint8_t c) override { return write(&c, 1); }
+	size_t write(const uint8_t* buffer, size_t size) override {
+		if(size > remaining) {
+			exceeded = true;
+			return 0;
+		}
+		size_t written = file.write(buffer, size);
+		remaining -= written;
+		return written;
+	}
+	int availableForWrite() override { return exceeded ? 0 : remaining + 1; }
+	#if defined(ESP8266)
+	bool outputCanTimeout() override { return !exceeded; }
+	#endif
+	int available() override { return 0; }
+	int read() override { return -1; }
+	int peek() override { return -1; }
+	bool exceeded = false;
+private:
+	File& file;
+	size_t remaining;
+};
+
 void handleUiLanguage() {
 	unsigned long start = millis();
 	if(config.isUiLanguageChanged()) {
@@ -1355,14 +1384,16 @@ void handleUiLanguage() {
 					ESP.wdtFeed();
 				#endif
 
-				if(status == HTTP_CODE_OK) {
+				if(status == HTTP_CODE_OK && http.getSize() <= TRANSLATION_MAX_SIZE) {
 					snprintf_P((char*) commonBuffer, BUF_SIZE_COMMON, PSTR("/translations-%s.json"), ui.language);
 					File file = LittleFS.open((char*) commonBuffer, "w");
-					size_t written = http.writeToStream(&file);
+					BoundedFileWriter bounded(file, TRANSLATION_MAX_SIZE);
+					int written = http.writeToStream(&bounded);
 					file.close();
-					if(written > 0) {
-						debugD_P(PSTR("Success (%lu written)"), written);
+					if(written > 0 && !bounded.exceeded) {
+						debugD_P(PSTR("Success (%d written)"), written);
 					} else {
+						LittleFS.remove((char*) commonBuffer);
 						debugW_P(PSTR("Failed to write language '%s' (%d written)"), ui.language, written);
 					}
 				} else {
@@ -2502,6 +2533,10 @@ void configFileParse() {
 			String line = String(buf+14);
 
 			uint8_t priceIndex = line.substring(0, line.indexOf(" ")).toInt();
+			if(priceIndex >= PRICE_CONFIG_MAX) {
+				debugW_P(PSTR("Price modifier %d exceeds the maximum of %d"), priceIndex, PRICE_CONFIG_MAX);
+				continue;
+			}
 
 			int nameStart = line.indexOf("\"");
 			if(nameStart < 0) {

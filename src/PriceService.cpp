@@ -474,11 +474,11 @@ bool PriceService::retrieve(const char* url, Stream* doc) {
                 #if defined(AMS_REMOTE_DEBUG)
                 if (debugger->isActive(RemoteDebug::ERROR))
                 #endif
-                debugger->printf(http->errorToString(status).c_str());
+                debugger->printf("%s", http->errorToString(status).c_str());
                 #if defined(AMS_REMOTE_DEBUG)
                 if (debugger->isActive(RemoteDebug::DEBUG))
                 #endif
-                debugger->printf(http->getString().c_str());
+                debugger->printf("%s", http->getString().c_str());
 
                 http->end();
                 return false;
@@ -628,16 +628,38 @@ PricesContainer* PriceService::fetchPrices(time_t t) {
             if(status == HTTP_CODE_OK) {
                 uint8_t content[1024];
 
-                WiFiClient* stream = http->getStreamPtr(); 
+                WiFiClient* stream = http->getStreamPtr();
+
+                int size = http->getSize();
+                if(size <= 0 || size > (int) sizeof(content)) {
+                    http->end();
+                    lastError = DATA_PARSE_INCOMPLETE;
+                    nextFetchDelayMinutes = 60;
+                    #if defined(AMS_REMOTE_DEBUG)
+                    if (debugger->isActive(RemoteDebug::ERROR))
+                    #endif
+                    debugger->printf_P(PSTR("(PriceService) Unexpected size of price response: %d\n"), size);
+                    return NULL;
+                }
 
                 DataParserContext ctx = {0,0,0,0};
-                ctx.length = stream->readBytes(content, http->getSize());
+                ctx.length = stream->readBytes(content, size);
                 http->end();
 
                 GCMParser gcm(key, auth);
                 int8_t gcmRet = gcm.parse(content, ctx);
                 if(gcmRet > 0) {
                     AmsPriceV2Header* header = (AmsPriceV2Header*) (content+gcmRet);
+
+                    if(ctx.length < sizeof(AmsPriceV2Header) || ctx.length < sizeof(AmsPriceV2Header) + header->numberOfPoints * (header->differentExportPrices ? 2 : 1) * sizeof(int32_t)) {
+                        lastError = DATA_PARSE_INCOMPLETE;
+                        nextFetchDelayMinutes = 60;
+                        #if defined(AMS_REMOTE_DEBUG)
+                        if (debugger->isActive(RemoteDebug::ERROR))
+                        #endif
+                        debugger->printf_P(PSTR("(PriceService) Price data shorter than its header says\n"));
+                        return NULL;
+                    }
 
                     PricesContainer* ret = new PricesContainer(header->source);
                     #if defined(AMS_REMOTE_DEBUG)
@@ -702,13 +724,13 @@ PricesContainer* PriceService::fetchPrices(time_t t) {
                 if (debugger->isActive(RemoteDebug::ERROR))
                 #endif
                 {
-                    debugger->printf(http->errorToString(status).c_str());
+                    debugger->printf("%s", http->errorToString(status).c_str());
                     debugger->println();
                 }
                 #if defined(AMS_REMOTE_DEBUG)
                 if (debugger->isActive(RemoteDebug::DEBUG))
                 #endif
-                debugger->printf(http->getString().c_str());
+                debugger->printf("%s", http->getString().c_str());
 
                 http->end();
             }
@@ -761,15 +783,10 @@ bool PriceService::save() {
     PriceConfig pc;
     File file = LittleFS.open(FILE_PRICE_CONF, "w");
     uint8_t count = priceConfig.size();
-    uint16_t bytes = 1 + (count * sizeof(pc));
-    char buf[bytes];
-    buf[0] = count;
+    file.write(count);
     for(uint8_t i = 0; i < count; i++) {
         pc = priceConfig.at(i);
-        memcpy(buf + 1 + (i * sizeof(pc)), &pc, sizeof(pc));
-    }
-    for(unsigned long i = 0; i < bytes; i++) {
-        file.write(buf[i]);
+        file.write((uint8_t*) &pc, sizeof(pc));
     }
     file.close();
 
@@ -797,6 +814,7 @@ bool PriceService::load() {
     PriceConfig pc;
     File file = LittleFS.open(FILE_PRICE_CONF, "r");
     uint8_t count = file.read();
+    if(count > PRICE_CONFIG_MAX) count = PRICE_CONFIG_MAX;
     for(uint8_t i = 0; i < count; i++) {
         file.readBytes((char*) &pc, sizeof(pc));
         this->priceConfig.push_back(pc);

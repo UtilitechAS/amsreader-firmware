@@ -360,3 +360,22 @@ void test_dsmr_encrypted_without_body_is_rejected(void) {
         free(p);
     }
 }
+
+void test_dsmr_encrypted_body_longer_than_any_buffer_is_incomplete(void) {
+    // A 4-byte GCM length close to 2^32 must not wrap around and let the
+    // telegram end at the '!' that follows
+    const uint8_t telegram[] = {
+        '/', 'E', 'G', 'M', '5', 'G', '1', '5', '\r', '\n', '\r', '\n',
+        0x00, 0x84, 0xFF, 0xFF, 0xFF, 0xFF, 0x30, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0C, 0x0E, 0x0F,
+        '!', '0', '0', '0', '0', '\r', '\n'
+    };
+    uint8_t key[16];
+    memset(key, 0xAB, sizeof(key));
+    GCMParser gcm(key, key);
+    uint8_t* p = exactCopy(telegram, sizeof(telegram));
+    DSMRParser dsmr(&gcm);
+    DataParserContext ctx = {DATA_TAG_DSMR, sizeof(telegram), 0, {}};
+    TEST_ASSERT_EQUAL(DATA_PARSE_INCOMPLETE, dsmr.parse(p, ctx, false, NULL));
+    free(p);
+}

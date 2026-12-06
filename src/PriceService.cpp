@@ -428,6 +428,11 @@ bool PriceService::loop() {
             }
             tomorrow = NULL;
         }
+        // Next-day prices can reach the price source some minutes after 13:00 CE(S)T. Until 15:00 a
+        // "not found" for tomorrow means they are late, not that the service has failed (#1345)
+        if(tomorrow == NULL && lastError == 404 && tm.Hour < 15) {
+            lastError = 0;
+        }
         currentPricePoint = getCurrentPricePointIndex();
         return tomorrow != NULL;
     }
@@ -617,6 +622,8 @@ PricesContainer* PriceService::fetchPrices(time_t t) {
         #elif defined(ESP32)
         if(http->begin(buf)) {
         #endif
+            const char* headerKeys[] = {"Retry-After"};
+            http->collectHeaders(headerKeys, 1);
             int status = http->GET();
 
             #if defined(ESP32)
@@ -709,12 +716,20 @@ PricesContainer* PriceService::fetchPrices(time_t t) {
                 }
             } else {
                 lastError = status;
-                if(status == 429) {
+                int retryAfter = http->header("Retry-After").toInt();
+                if(retryAfter > 0) {
+                    // The hub says when it is worth asking again
+                    nextFetchDelayMinutes = min(255, (retryAfter + 59) / 60);
+                } else if(status == 429) {
                     nextFetchDelayMinutes = 60;
                 } else if(status == 404) {
                     nextFetchDelayMinutes = 15;
                 } else {
                     nextFetchDelayMinutes = 5;
+                }
+                if(status == 425) {
+                    // Too early: the prices are not published yet, which is waiting, not a failure
+                    lastError = 0;
                 }
                 #if defined(AMS_REMOTE_DEBUG)
                 if (debugger->isActive(RemoteDebug::ERROR))

@@ -71,6 +71,7 @@ test/
 scripts/
   addversion.py       — writes src/generated_version.h before compile
   generate_includes.py — embeds ui/dist + json templates as C PROGMEM arrays
+  check_app_size.py   — post-build: fails when firmware.bin exceeds the env's custom_max_app_size
 ```
 
 ## Architecture
@@ -226,7 +227,7 @@ Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`; `vX.Y.Z-rcN` runs `
 
 `AmsFirmwareUpdater` handles both the online upgrade (one 4 kB block per request from the hub, each checked against `x-Chunk-MD5`, the image against `x-MD5`) and the web upload (`AmsWebServer::firmwareUpload()`, which answers once from `firmwarePost()` after the whole file is received). Every write is bounds-checked against the update partition (ESP32) or the staging area (ESP8266: 1 MB at 0x100000, so it never overlaps the running sketch) and fails with `AMS_UPDATE_ERR_TOO_LARGE`. A new error code needs an entry under `errors.upgrade` in `localazy/source/en.json`.
 
-On ESP32, `relocateOrRepartitionIfNecessary()` migrates devices with the old 0x140000 app partitions to `AMS_PARTITION_APP_SIZE`, one step per boot (see the comment above it). Each new table is checked, written in one erase and one write, and read back; a failed write puts the original table back. Tables without a coredump partition (release zips up to early v2.2.x) are migrated too; they get a coredump partition at the end of the old LittleFS. A release whose ESP32-S2 image exceeds 0x140000 cannot reach a device that has not migrated yet.
+On ESP32, `relocateOrRepartitionIfNecessary()` migrates devices with the old 0x140000 app partitions to `AMS_PARTITION_APP_SIZE`, one step per boot (see the comment above it). Each new table is checked, written in one erase and one write, and read back; a failed write puts the original table back. Tables without a coredump partition (release zips up to early v2.2.x) are migrated too; they get a coredump partition at the end of the old LittleFS. A release whose ESP32-S2 image exceeds 0x140000 cannot reach a device that has not migrated yet. For 2.6.2, `env:esp32s2` is a transitional build without KMP and Zmart Charge, with `custom_max_app_size = 0x140000` so the build fails if it no longer fits; 2.6.3 restores the full build.
 
 ### Positions Within a Local Day
 

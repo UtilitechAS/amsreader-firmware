@@ -324,7 +324,9 @@
       "5": "Unable to read firmware from partition for verification",
       "6": "Firmware verification failed, incorrect checksum",
       "64": "Too many reboots",
-      "7": "Unable to activate new firmware"
+      "7": "Unable to activate new firmware",
+      "8": "Firmware is too large for this device",
+      "9": "Upload was interrupted"
     },
     "wifi": {
       "1": "SSID not found",

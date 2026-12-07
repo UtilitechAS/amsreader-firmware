@@ -51,6 +51,13 @@
 
 #define WIFI_TEST_TIMEOUT 30000
 
+#define FIRMWARE_UPLOAD_NONE 0
+#define FIRMWARE_UPLOAD_RUNNING 1
+#define FIRMWARE_UPLOAD_DONE 2
+#define FIRMWARE_UPLOAD_FAILED 3
+// Upload errors that do not come from the updater use negative codes, the updater's are positive
+#define FIRMWARE_UPLOAD_ERR_EXTENSION -1
+
 class AmsWebServer {
 public:
 	#if defined(AMS_REMOTE_DEBUG)
@@ -112,6 +119,8 @@ private:
 	bool uploading = false;
 	File file;
 	bool performRestart = false;
+	uint8_t firmwareUploadState = 0;
+	int8_t firmwareUploadError = 0;
 	char priceRegion[17]  = {};
 	char priceCurrency[4] = {};
 	#if defined(AMS2MQTT_FIRMWARE_URL)
@@ -170,6 +179,7 @@ private:
 	void firmwareHtml();
 	void firmwarePost();
 	void firmwareUpload();
+	void firmwareUploadFailed(int8_t error);
 	void isAliveCheck();
 	void fwchannel();
 

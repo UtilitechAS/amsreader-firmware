@@ -20,11 +20,14 @@
     #define AMS_PARTITION_APP0_OFFSET 0x10000
     #define AMS_PARTITION_APP_SIZE 0x1D0000
     #define AMS_PARTITION_MIN_SPIFFS_SIZE 0x20000
+    #define AMS_PARTITION_MAX_ENTRIES 10
 #elif defined(ESP8266)
 	#include <ESP8266HTTPClient.h>
 
-    #define AMS_FLASH_SKETCH_SIZE 0xFEFF0
-    #define AMS_FLASH_OTA_START AMS_FLASH_OTA_SIZE
+    // A sketch (eboot + app) can occupy at most the first 1 MB of flash. New firmware is staged
+    // in the next 1 MB, so it never overlaps the running firmware, and copied to 0x0 by eboot.
+    #define AMS_FLASH_OTA_START 0x100000
+    #define AMS_FLASH_MAX_SKETCH_SIZE 0x100000
 #endif
 
 #if defined(AMS_REMOTE_DEBUG)
@@ -39,6 +42,8 @@
 #define AMS_UPDATE_ERR_READ 5
 #define AMS_UPDATE_ERR_MD5 6
 #define AMS_UPDATE_ERR_ACTIVATE 7
+#define AMS_UPDATE_ERR_TOO_LARGE 8
+#define AMS_UPDATE_ERR_ABORTED 9
 #define AMS_UPDATE_ERR_REBOOT 64
 #define AMS_UPDATE_ERR_SUCCESS_SIGNAL 122
 #define AMS_UPDATE_ERR_SUCCESS_CONFIRMED 123
@@ -77,6 +82,10 @@ public:
     bool startFirmwareUpload(uint32_t size, const char* version);
     bool addFirmwareUploadChunk(uint8_t* buf, size_t length);
     bool completeFirmwareUpload(uint32_t size);
+    void abortFirmwareUpload();
+
+    int8_t getErrorCode() { return updateStatus.errorCode; }
+    uint32_t getMaxFirmwareSize();
 
 private:
     #if defined(ESP8266)
@@ -107,6 +116,7 @@ private:
     UpgradeInformation updateStatus = {"","",0,0,0,0,0};
     uint16_t lastSaveBlocksWritten = 0;
     String md5;
+    String chunkMd5;
 
     uint32_t lastVersionCheck = 0;
     uint8_t firmwareChannel;
@@ -123,32 +133,34 @@ private:
     bool activateNewFirmware();
     bool writeUpdateStatus();
     bool isFlashReadyForNextUpdateVersion(uint32_t size);
+    void setError(int8_t errorCode);
+    bool allocateBuffer();
 
     uint8_t* buf = NULL;
     uint16_t bufPos = 0;
 
     #if defined(ESP32)
-    bool readPartition(uint8_t num, const esp_partition_info_t* info);
-    bool writePartition(uint8_t num, const esp_partition_info_t* info);
+    uint8_t readPartitionTable(esp_partition_info_t* parts, uint8_t max);
+    void logPartitionTable(const esp_partition_info_t* parts, uint8_t count);
     bool copyData(const esp_partition_info_t* src, esp_partition_info_t* dst, bool eraseFirst=true);
     bool copyFile(fs::LittleFSFS* src, fs::LittleFSFS* dst, const char* filename);
     uint8_t* extractFileData(const char* filename, size_t& size);
     void saveFileData(const char* filename, uint8_t* data, size_t size);
 
-    bool relocateAppToFirst(const esp_partition_t* active);
-    bool findPartition(const char* label, const esp_partition_info_t* info);
+    bool relocateAppToFirst(const esp_partition_t* active, const esp_partition_info_t* parts, uint8_t count);
+    bool findPartition(const char* label, const esp_partition_info_t* parts, uint8_t count, esp_partition_info_t* info);
 
-    bool hasLargeEnoughAppPartitions();
-    bool canMigratePartitionTable();
-    bool hasTwoSpiffs();
-    bool spiffsOnCorrectLocation();
+    bool hasLargeEnoughAppPartitions(const esp_partition_info_t* parts, uint8_t count);
+    bool canMigratePartitionTable(const esp_partition_info_t* parts, uint8_t count);
+    bool hasTwoSpiffs(const esp_partition_info_t* parts, uint8_t count);
+    bool spiffsOnCorrectLocation(const esp_partition_info_t* parts, uint8_t count);
     bool hasFiles();
 
-    bool clearPartitionTable();
-    bool writeNewPartitionChecksum(uint8_t num);
-    bool writePartitionTableWithSpiffsAtOldAndApp1();
-    bool writePartitionTableWithSpiffsAtApp1AndNew();
-    bool writePartitionTableFinal();
+    bool isPartitionTableSane(const esp_partition_info_t* parts, uint8_t count);
+    bool writePartitionTable(const esp_partition_info_t* parts, uint8_t count);
+    bool writePartitionTableWithSpiffsAtOldAndApp1(const esp_partition_info_t* parts, uint8_t count);
+    bool writePartitionTableWithSpiffsAtApp1AndNew(const esp_partition_info_t* parts, uint8_t count);
+    bool writePartitionTableFinal(const esp_partition_info_t* parts, uint8_t count);
 
     bool moveLittleFsFromOldToApp1();
     bool moveLittleFsFromApp1ToNew();

@@ -6,16 +6,22 @@
 #include "AmsFirmwareUpdater.h"
 #include "AmsStorage.h"
 #include "FirmwareVersion.h"
+#include "MD5Builder.h"
 
 #if defined(ESP32)
 #include "esp_ota_ops.h"
 #include "esp_littlefs.h"
 #include "driver/spi_common.h"
 #include "esp_flash_spi_init.h"
-#include "MD5Builder.h"
 #elif defined(ESP8266)
 #include "flash_hal.h"
 #include "eboot_command.h"
+#endif
+
+#if defined(AMS_REMOTE_DEBUG)
+#define UPDATER_LOG(level, ...) do { if(debugger->isActive(RemoteDebug::level)) debugger->printf_P(__VA_ARGS__); } while(0)
+#else
+#define UPDATER_LOG(level, ...) do { debugger->printf_P(__VA_ARGS__); } while(0)
 #endif
 
 #if defined(AMS_REMOTE_DEBUG)
@@ -56,11 +62,25 @@ bool AmsFirmwareUpdater::setTargetVersion(const char* version) {
     updateStatus.errorCode = AMS_UPDATE_ERR_OK;
     updateStatus.reboot_count = 0;
 
-    if(buf == NULL) buf = (uint8_t*) malloc(UPDATE_BUF_SIZE);
+    if(!allocateBuffer()) return false;
     memset(buf, 0, UPDATE_BUF_SIZE);
     bufPos = 0;
 
     return true;
+}
+
+bool AmsFirmwareUpdater::allocateBuffer() {
+    if(buf == NULL) buf = (uint8_t*) malloc(UPDATE_BUF_SIZE);
+    if(buf == NULL) {
+        UPDATER_LOG(ERROR, PSTR("Unable to allocate %d bytes for firmware buffer\n"), UPDATE_BUF_SIZE);
+        return false;
+    }
+    return true;
+}
+
+void AmsFirmwareUpdater::setError(int8_t errorCode) {
+    updateStatus.errorCode = errorCode;
+    updateStatusChanged = true; // Persist and publish the failure, so the UI and MQTT stop showing progress
 }
 
 void AmsFirmwareUpdater::getUpgradeInformation(UpgradeInformation& upinfo) {
@@ -74,6 +94,16 @@ void AmsFirmwareUpdater::setUpgradeInformation(UpgradeInformation& upinfo) {
     #endif
     debugger->printf_P(PSTR("Upgrade status information updated\n"));
     if(strlen(updateStatus.toVersion) > 0 && updateStatus.size > 0 && updateStatus.block_position * UPDATE_BUF_SIZE < updateStatus.size) {
+        if(updateStatus.errorCode == AMS_UPDATE_ERR_TOO_LARGE) {
+            return; // Retrying will not make it fit
+        }
+        if(strcmp(updateStatus.fromVersion, FirmwareVersion::VersionString) != 0) {
+            // The blocks written so far were placed by other firmware, which may stage the image elsewhere
+            UPDATER_LOG(WARNING, PSTR("Upgrade to %s was started by %s, restarting download\n"), updateStatus.toVersion, updateStatus.fromVersion);
+            strlcpy(updateStatus.fromVersion, FirmwareVersion::VersionString, sizeof(updateStatus.fromVersion));
+            updateStatus.block_position = 0;
+            updateStatus.retry_count = 0;
+        }
         #if defined(AMS_REMOTE_DEBUG)
         if (debugger->isActive(RemoteDebug::INFO))
         #endif
@@ -97,7 +127,8 @@ void AmsFirmwareUpdater::ackUpgradeInformationChanged() {
 }
 
 float AmsFirmwareUpdater::getProgress() {
-    if(strlen(updateStatus.toVersion) == 0 || updateStatus.size == 0 || updateStatus.errorCode >= AMS_UPDATE_ERR_SUCCESS_SIGNAL) return -1.0;
+    // Only an upgrade that is still running has progress. A failed one must not look like it is in progress forever.
+    if(strlen(updateStatus.toVersion) == 0 || updateStatus.size == 0 || updateStatus.errorCode != AMS_UPDATE_ERR_OK) return -1.0;
     return min((float) 100.0, ((((float) updateStatus.block_position) * UPDATE_BUF_SIZE) / updateStatus.size) * 100);
 }
 
@@ -115,11 +146,11 @@ void AmsFirmwareUpdater::loop() {
 
         unsigned long start = 0, end = 0;
 
-        if(buf == NULL) buf = (uint8_t*) malloc(UPDATE_BUF_SIZE);
+        if(!allocateBuffer()) return;
         if(updateStatus.size == 0) {
             start = millis();
             if(!fetchVersionDetails()) {
-                updateStatus.errorCode = AMS_UPDATE_ERR_DETAILS;
+                setError(AMS_UPDATE_ERR_DETAILS);
                 return;
             }
             end = millis();
@@ -127,78 +158,71 @@ void AmsFirmwareUpdater::loop() {
             if (debugger->isActive(RemoteDebug::DEBUG))
             #endif
             debugger->printf_P(PSTR("fetch details took %lums\n"), end-start);
+            if(updateStatus.size == 0) {
+                UPDATER_LOG(ERROR, PSTR("Server did not report the size of %s\n"), updateStatus.toVersion);
+                setError(AMS_UPDATE_ERR_DETAILS);
+                return;
+            }
+            if(!isFlashReadyForNextUpdateVersion(updateStatus.size)) {
+                setError(AMS_UPDATE_ERR_TOO_LARGE);
+                return;
+            }
             updateStatus.retry_count = 0;
             updateStatus.block_position = 0;
             updateStatus.errorCode = AMS_UPDATE_ERR_OK;
         } else if(updateStatus.block_position * UPDATE_BUF_SIZE < updateStatus.size) {
+            // One request per block: the hub sends exactly one block and an MD5 of it, so each block
+            // can be checked before it is written
             HTTPClient http;
             start = millis();
-            if(!fetchFirmwareChunk(http)) {
-                if(updateStatus.retry_count++ > UPDATE_MAX_BLOCK_RETRY) {
-                    updateStatus.errorCode = AMS_UPDATE_ERR_FETCH;
-                    updateStatusChanged = true;
+            bool ok = fetchFirmwareChunk(http);
+            if(ok) {
+                uint32_t expected = min((uint32_t) UPDATE_BUF_SIZE, updateStatus.size - (updateStatus.block_position * UPDATE_BUF_SIZE));
+                memset(buf, 0, UPDATE_BUF_SIZE);
+                size_t bytes = http.getStreamPtr()->readBytes(buf, expected);
+                if(bytes != expected) {
+                    UPDATER_LOG(WARNING, PSTR("Short read of block %d: %lu of %lu bytes\n"), updateStatus.block_position, bytes, expected);
+                    ok = false;
+                } else if(!chunkMd5.isEmpty()) {
+                    MD5Builder blockMd5;
+                    blockMd5.begin();
+                    blockMd5.add(buf, bytes);
+                    blockMd5.calculate();
+                    if(!chunkMd5.equalsIgnoreCase(blockMd5.toString())) {
+                        UPDATER_LOG(WARNING, PSTR("Block %d has MD5 %s, expected %s\n"), updateStatus.block_position, blockMd5.toString().c_str(), chunkMd5.c_str());
+                        ok = false;
+                    }
                 }
-                writeUpdateStatus();
-                http.end();
-                return;
             }
+            http.end();
             end = millis();
             #if defined(AMS_REMOTE_DEBUG)
             if (debugger->isActive(RemoteDebug::DEBUG))
             #endif
             debugger->printf_P(PSTR("fetch chunk took %lums\n"), end-start);
 
-            start = millis();
-            WiFiClient* client = http.getStreamPtr();
-            updateStatus.retry_count = 0;
-            if(!client->available()) {
-                http.end();
+            if(!ok) {
+                if(updateStatus.retry_count++ > UPDATE_MAX_BLOCK_RETRY) {
+                    setError(AMS_UPDATE_ERR_FETCH);
+                }
+                writeUpdateStatus();
                 return;
             }
-            end = millis();
-            #if defined(AMS_REMOTE_DEBUG)
-            if (debugger->isActive(RemoteDebug::DEBUG))
-            #endif
-            debugger->printf_P(PSTR("get ptr took %lums (%d) \n"), end-start, client->available());
-            size_t bytes = UPDATE_BUF_SIZE; // To start first loop
-            while(bytes > 0 && client->available() > 0) {
-                start = millis();
-                memset(buf, 0, UPDATE_BUF_SIZE);
-                bytes = client->readBytes(buf, min((uint32_t) UPDATE_BUF_SIZE, updateStatus.size - (updateStatus.block_position * UPDATE_BUF_SIZE)));
-                end = millis();
-                #if defined(AMS_REMOTE_DEBUG)
-                if (debugger->isActive(RemoteDebug::DEBUG))
-                #endif
-                debugger->printf_P(PSTR("read buffer took %lums (%lu bytes, %d left)\n"), end-start, bytes, client->available());
-                if(bytes > 0) {
-                    start = millis();
-                    if(!writeBufferToFlash()) {
-                        http.end();
-                        return;
-                    }
-                    end = millis();
-                    #if defined(AMS_REMOTE_DEBUG)
-                    if (debugger->isActive(RemoteDebug::DEBUG))
-                    #endif
-                    debugger->printf_P(PSTR("write buffer took %lums\n"), end-start);
-                }
-                start = millis();
-                if(!hw->isVoltageOptimal(0.2)) {
-                    writeUpdateStatus();
-                }
-                end = millis();
-                #if defined(AMS_REMOTE_DEBUG)
-                if (debugger->isActive(RemoteDebug::DEBUG))
-                #endif
-                debugger->printf_P(PSTR("check voltage took %lums\n"), end-start);
-            }
+            updateStatus.retry_count = 0;
+
             start = millis();
-            http.end();
+            if(!writeBufferToFlash()) {
+                return; // writeBufferToFlash has set the error
+            }
             end = millis();
             #if defined(AMS_REMOTE_DEBUG)
             if (debugger->isActive(RemoteDebug::DEBUG))
             #endif
-            debugger->printf_P(PSTR("http end took %lums\n"), end-start);
+            debugger->printf_P(PSTR("write buffer took %lums\n"), end-start);
+
+            if(!hw->isVoltageOptimal(0.2)) {
+                writeUpdateStatus();
+            }
         } else if(updateStatus.block_position * UPDATE_BUF_SIZE >= updateStatus.size) {
             if(!completeFirmwareUpload(updateStatus.size)) return;
             updateStatus.errorCode = AMS_UPDATE_ERR_SUCCESS_SIGNAL;
@@ -335,8 +359,8 @@ bool AmsFirmwareUpdater::fetchVersionDetails() {
 }
 
 bool AmsFirmwareUpdater::fetchFirmwareChunk(HTTPClient& http) {
-    const char * headerkeys[] = { "x-MD5" };
-    http.collectHeaders(headerkeys, 1);
+    const char * headerkeys[] = { "x-MD5", "x-Chunk-MD5" };
+    http.collectHeaders(headerkeys, 2);
 
     uint32_t start = updateStatus.block_position * UPDATE_BUF_SIZE;
     uint32_t end = start + (UPDATE_BUF_SIZE * 1);
@@ -362,10 +386,13 @@ bool AmsFirmwareUpdater::fetchFirmwareChunk(HTTPClient& http) {
         http.addHeader(F("Cache-Control"), "no-cache");
         http.addHeader(F("x-AMS-version"), FirmwareVersion::VersionString);
         http.addHeader(F("Range"), range);
-        if(http.GET() == 206) {
+        int status = http.GET();
+        if(status == 206) {
             this->md5 = http.header("x-MD5");
+            this->chunkMd5 = http.header("x-Chunk-MD5");
             return true;
         }
+        UPDATER_LOG(WARNING, PSTR("Fetching block %d of %s failed with HTTP %d\n"), updateStatus.block_position, updateStatus.toVersion, status);
     }
     return false;
 }
@@ -384,31 +411,35 @@ bool AmsFirmwareUpdater::writeUpdateStatus() {
 }
 
 bool AmsFirmwareUpdater::startFirmwareUpload(uint32_t size, const char* version) {
-    if(!isFlashReadyForNextUpdateVersion(size)) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("No eligable partition was found for upgrade\n"));
-        return false;
-    }
-
     if(!setTargetVersion(version)) {
         return false;
     }
+    // setTargetVersion keeps the state of an unfinished upgrade to the same version; an upload always starts over
     updateStatus.size = size;
+    updateStatus.block_position = 0;
+    updateStatus.retry_count = 0;
+    updateStatus.reboot_count = 0;
+    updateStatus.errorCode = AMS_UPDATE_ERR_OK;
+    bufPos = 0;
+    lastSaveBlocksWritten = 0;
     md5 = F("unknown");
+
+    if(!isFlashReadyForNextUpdateVersion(size)) {
+        setError(AMS_UPDATE_ERR_TOO_LARGE);
+        return false;
+    }
     return true;
 }
 
 bool AmsFirmwareUpdater::addFirmwareUploadChunk(uint8_t* buf, size_t length) {
+    if(this->buf == NULL || updateStatus.errorCode != AMS_UPDATE_ERR_OK) {
+        return false;
+    }
     for(size_t i = 0; i < length; i++) {
         this->buf[bufPos++] = buf[i];
         if(bufPos == UPDATE_BUF_SIZE) {
             if(!writeBufferToFlash()) {
-                #if defined(AMS_REMOTE_DEBUG)
-                if (debugger->isActive(RemoteDebug::ERROR))
-                #endif
-                debugger->printf_P(PSTR("Unable to write to flash\n"));
+                UPDATER_LOG(ERROR, PSTR("Unable to write to flash\n"));
                 return false;
             }
             bufPos = 0;
@@ -419,43 +450,40 @@ bool AmsFirmwareUpdater::addFirmwareUploadChunk(uint8_t* buf, size_t length) {
 }
 
 bool AmsFirmwareUpdater::completeFirmwareUpload(uint32_t size) {
-    #if defined(AMS_REMOTE_DEBUG)
-    if (debugger->isActive(RemoteDebug::INFO))
-    #endif
-    debugger->printf_P(PSTR("Firmware write complete\n"));
+    UPDATER_LOG(INFO, PSTR("Firmware write complete\n"));
 
     if(bufPos > 0) {
-        writeBufferToFlash();
+        bool written = writeBufferToFlash();
         bufPos = 0;
-    }
-    if(md5.equals(F("unknown"))) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::INFO))
-        #endif
-        debugger->printf_P(PSTR("No MD5, skipping verification\n"));
-    } else if(verifyChecksum()) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::INFO))
-        #endif
-        debugger->printf_P(PSTR("MD5 verified!\n"));
-    } else {
-        updateStatus.errorCode = AMS_UPDATE_ERR_MD5;
-        updateStatusChanged = true;
-        return false;
+        if(!written) {
+            return false; // writeBufferToFlash has set the error
+        }
     }
 
     if(updateStatus.size == 0) {
         updateStatus.size = size;
     } else if(size > 0 && updateStatus.size != size) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::INFO))
-        #endif
-        debugger->printf_P(PSTR("Expected size %lu is different from actual size %ly!\n"), updateStatus.size, size);
+        UPDATER_LOG(WARNING, PSTR("Expected size %lu is different from actual size %lu!\n"), updateStatus.size, size);
+    }
+    if(updateStatus.size == 0 || (uint32_t) updateStatus.block_position * UPDATE_BUF_SIZE < updateStatus.size) {
+        UPDATER_LOG(ERROR, PSTR("Only %lu of %lu bytes were written\n"), (uint32_t) updateStatus.block_position * UPDATE_BUF_SIZE, updateStatus.size);
+        setError(AMS_UPDATE_ERR_WRITE);
+        return false;
+    }
+
+    if(md5.equals(F("unknown"))) {
+        UPDATER_LOG(INFO, PSTR("No MD5, skipping verification\n"));
+    } else if(verifyChecksum()) {
+        UPDATER_LOG(INFO, PSTR("MD5 verified!\n"));
+    } else {
+        if(updateStatus.errorCode == AMS_UPDATE_ERR_OK) {
+            setError(AMS_UPDATE_ERR_MD5);
+        }
+        return false;
     }
 
     if(!activateNewFirmware()) {
-        updateStatus.errorCode = AMS_UPDATE_ERR_ACTIVATE;
-        updateStatusChanged = true;
+        setError(AMS_UPDATE_ERR_ACTIVATE);
         return false;
     }
     updateStatus.errorCode = AMS_UPDATE_ERR_SUCCESS_CONFIRMED;
@@ -463,41 +491,59 @@ bool AmsFirmwareUpdater::completeFirmwareUpload(uint32_t size) {
     return true;
 }
 
+void AmsFirmwareUpdater::abortFirmwareUpload() {
+    UPDATER_LOG(WARNING, PSTR("Firmware upload was aborted after %d blocks\n"), updateStatus.block_position);
+    bufPos = 0;
+    if(updateStatus.errorCode == AMS_UPDATE_ERR_OK) {
+        setError(AMS_UPDATE_ERR_ABORTED);
+    }
+}
+
 #if defined(ESP32)
-bool AmsFirmwareUpdater::isFlashReadyForNextUpdateVersion(uint32_t size) {
+uint32_t AmsFirmwareUpdater::getMaxFirmwareSize() {
     const esp_partition_t* partition = esp_ota_get_next_update_partition(NULL);
-    if(partition == NULL) return false;
-    esp_partition_info_t p_info;
-    if(!findPartition(partition->label, &p_info)) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to find partition info for next update partition\n"));
+    return partition == NULL ? 0 : partition->size;
+}
+
+bool AmsFirmwareUpdater::isFlashReadyForNextUpdateVersion(uint32_t size) {
+    uint32_t max = getMaxFirmwareSize();
+    if(max == 0) {
+        UPDATER_LOG(ERROR, PSTR("No partition available for firmware upgrade\n"));
         return false;
     }
-    if(p_info.pos.size < size) return false;
+    if(size > max) {
+        UPDATER_LOG(ERROR, PSTR("Firmware of %lu bytes does not fit in the update partition of %lu bytes\n"), size, max);
+        return false;
+    }
     return true;
 }
 
 bool AmsFirmwareUpdater::writeBufferToFlash() {
     uint32_t offset = updateStatus.block_position * UPDATE_BUF_SIZE;
     const esp_partition_t* partition = esp_ota_get_next_update_partition(NULL);
+    if(partition == NULL || offset + UPDATE_BUF_SIZE > partition->size) {
+        // Partitions are a multiple of the block size, so this only triggers when the image is larger than the partition
+        UPDATER_LOG(ERROR, PSTR("Firmware does not fit in the update partition of %lu bytes\n"), partition == NULL ? 0 : partition->size);
+        #if defined(AMS_REMOTE_DEBUG)
+        if (debugger->isActive(RemoteDebug::INFO))
+        #endif
+        {
+            esp_partition_info_t parts[AMS_PARTITION_MAX_ENTRIES];
+            logPartitionTable(parts, readPartitionTable(parts, AMS_PARTITION_MAX_ENTRIES));
+        }
+        setError(AMS_UPDATE_ERR_TOO_LARGE);
+        return false;
+    }
     esp_err_t eraseErr = esp_partition_erase_range(partition, offset, UPDATE_BUF_SIZE);
     if(eraseErr != ESP_OK) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("esp_partition_erase_range(%s, %lu, %lu) failed with %d\n"), partition->label, offset, UPDATE_BUF_SIZE, eraseErr);
-        updateStatus.errorCode = AMS_UPDATE_ERR_ERASE;
+        UPDATER_LOG(ERROR, PSTR("esp_partition_erase_range(%s, %lu, %lu) failed with %d\n"), partition->label, offset, UPDATE_BUF_SIZE, eraseErr);
+        setError(AMS_UPDATE_ERR_ERASE);
         return false;
     }
     esp_err_t writeErr = esp_partition_write(partition, offset, buf, UPDATE_BUF_SIZE);
     if(writeErr != ESP_OK) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("esp_partition_write(%s, %lu, buf, %lu) failed with %d\n"), partition->label, offset, UPDATE_BUF_SIZE, writeErr);
-        updateStatus.errorCode = AMS_UPDATE_ERR_WRITE;
+        UPDATER_LOG(ERROR, PSTR("esp_partition_write(%s, %lu, buf, %lu) failed with %d\n"), partition->label, offset, UPDATE_BUF_SIZE, writeErr);
+        setError(AMS_UPDATE_ERR_WRITE);
         return false;
     }
     updateStatus.block_position++;
@@ -506,133 +552,291 @@ bool AmsFirmwareUpdater::writeBufferToFlash() {
 
 bool AmsFirmwareUpdater::activateNewFirmware() {
     const esp_partition_t* partition = esp_ota_get_next_update_partition(NULL);
+    if(partition == NULL) {
+        UPDATER_LOG(ERROR, PSTR("No partition to activate\n"));
+        return false;
+    }
+    // Also validates the image, so an incomplete or corrupt image fails here
     esp_err_t ret = esp_ota_set_boot_partition(partition);
     if(ret != ESP_OK) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to activate firmware (%d)\n"), ret);
+        UPDATER_LOG(ERROR, PSTR("Unable to activate firmware in %s (%s)\n"), partition->label, esp_err_to_name(ret));
         return false;
     }
     return true;
 }
 
+/*
+ * Old devices have the Arduino default partition table, with 0x140000 byte app partitions. Firmware
+ * outgrows that, so they are migrated to app partitions of AMS_PARTITION_APP_SIZE, one step per boot:
+ *
+ *   1. Running from app1: copy the app to app0 and boot from there.
+ *   2. Files to keep: app1 becomes "tmpfs" and the old LittleFS "oldfs".
+ *   3. Files are copied from oldfs to tmpfs; a "dummy" partition covers the rest of the old area and
+ *      "newfs" is placed where LittleFS will end up.
+ *   4. Files are copied from tmpfs to newfs, and the final table is written.
+ *
+ * Without files to keep, step 4 follows step 1 directly. The device does not boot without a valid
+ * table, so every table is checked before it is written, written in one go and read back.
+ */
 bool AmsFirmwareUpdater::relocateOrRepartitionIfNecessary() {
     const esp_partition_t* active = esp_ota_get_running_partition();
-    #if defined(AMS_REMOTE_DEBUG)
-    if (debugger->isActive(RemoteDebug::INFO))
-    #endif
-    debugger->printf_P(PSTR("Firmware currently running from %s\n"), active->label);
+    UPDATER_LOG(INFO, PSTR("Firmware currently running from %s\n"), active->label);
     if(active->type != ESP_PARTITION_TYPE_APP) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Not running on APP partition?!\n"));
+        UPDATER_LOG(ERROR, PSTR("Not running on APP partition?!\n"));
         return false;
     }
 
-    #if defined(AMS_REMOTE_DEBUG)
-    if (debugger->isActive(RemoteDebug::DEBUG))
-    #endif
-    debugger->printf_P(PSTR("Small partition, repartitioning\n"));
+    esp_partition_info_t parts[AMS_PARTITION_MAX_ENTRIES];
+    uint8_t count = readPartitionTable(parts, AMS_PARTITION_MAX_ENTRIES);
+    if(count == 0) {
+        UPDATER_LOG(ERROR, PSTR("Unable to read the partition table\n"));
+        return false;
+    }
 
-    if(buf == NULL) buf = (uint8_t*) malloc(UPDATE_BUF_SIZE);
-
-    if(hasTwoSpiffs()) {
-        if(spiffsOnCorrectLocation()) {
-            moveLittleFsFromApp1ToNew();
-            return writePartitionTableFinal();
+    bool changed;
+    if(hasTwoSpiffs(parts, count)) {
+        UPDATER_LOG(INFO, PSTR("Continuing partition table migration\n"));
+        if(!allocateBuffer()) return false;
+        if(spiffsOnCorrectLocation(parts, count)) {
+            if(!moveLittleFsFromApp1ToNew()) {
+                UPDATER_LOG(WARNING, PSTR("Files could not be moved to the new LittleFS\n"));
+            }
+            changed = writePartitionTableFinal(parts, count);
         } else {
-            moveLittleFsFromOldToApp1();
-            return writePartitionTableWithSpiffsAtApp1AndNew();
+            if(!moveLittleFsFromOldToApp1()) {
+                UPDATER_LOG(WARNING, PSTR("Files could not be moved to the temporary LittleFS\n"));
+            }
+            changed = writePartitionTableWithSpiffsAtApp1AndNew(parts, count);
         }
-
-    } else if(hasLargeEnoughAppPartitions()) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::DEBUG))
-        #endif
-        debugger->printf_P(PSTR("Partition is large enough, no change\n"));
+    } else if(hasLargeEnoughAppPartitions(parts, count)) {
+        UPDATER_LOG(DEBUG, PSTR("Partition is large enough, no change\n"));
         return false;
-    } else if(!canMigratePartitionTable()) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::WARNING))
-        #endif
-        debugger->printf_P(PSTR("Not able to migrate partition table\n"));
-        return false;
-    } else if(active->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_MIN) {
-        // Before we repartition, we need to make sure the firmware is running fra first app partition
-        return relocateAppToFirst(active);
-    } else if(hasFiles()) {
-        return writePartitionTableWithSpiffsAtOldAndApp1();
     } else {
-        return writePartitionTableFinal();
+        UPDATER_LOG(WARNING, PSTR("App partitions are smaller than %lu bytes\n"), (uint32_t) AMS_PARTITION_APP_SIZE);
+        logPartitionTable(parts, count);
+        if(!canMigratePartitionTable(parts, count)) {
+            UPDATER_LOG(WARNING, PSTR("Not able to migrate partition table\n"));
+            return false;
+        }
+        if(!allocateBuffer()) return false;
+        if(active->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_MIN) {
+            // Before we repartition, we need to make sure the firmware is running from the first app partition
+            return relocateAppToFirst(active, parts, count);
+        }
+        UPDATER_LOG(INFO, PSTR("Small partition, repartitioning\n"));
+        changed = hasFiles() ? writePartitionTableWithSpiffsAtOldAndApp1(parts, count) : writePartitionTableFinal(parts, count);
     }
+
+    if(!changed) {
+        // A failed write can leave a damaged table behind, and the device will not boot with that
+        esp_partition_info_t current[AMS_PARTITION_MAX_ENTRIES];
+        uint8_t currentCount = readPartitionTable(current, AMS_PARTITION_MAX_ENTRIES);
+        if(currentCount != count || memcmp(current, parts, count * sizeof(esp_partition_info_t)) != 0) {
+            UPDATER_LOG(ERROR, PSTR("Partition table was damaged, writing the original back\n"));
+            if(!writePartitionTable(parts, count)) {
+                UPDATER_LOG(ERROR, PSTR("Unable to restore the partition table\n"));
+            }
+        }
+    }
+    return changed;
 }
 
-bool AmsFirmwareUpdater::relocateAppToFirst(const esp_partition_t* active) {
+bool AmsFirmwareUpdater::relocateAppToFirst(const esp_partition_t* active, const esp_partition_info_t* parts, uint8_t count) {
     const esp_partition_t* app0 = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_MIN, NULL);
-
-    #if defined(AMS_REMOTE_DEBUG)
-    if (debugger->isActive(RemoteDebug::INFO))
-    #endif
-    debugger->printf_P(PSTR("Relocating %s to %s\n"), active->label, app0->label);
-
-    esp_partition_info_t p_active, p_app0;
-    if(!findPartition(active->label, &p_active)) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to find partition info for active partition\n"));
+    if(app0 == NULL) {
+        UPDATER_LOG(ERROR, PSTR("No first app partition\n"));
         return false;
     }
-    if(!findPartition(app0->label, &p_app0)) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to find partition info for active partition\n"));
+
+    UPDATER_LOG(INFO, PSTR("Relocating %s to %s\n"), active->label, app0->label);
+
+    esp_partition_info_t p_active, p_app0;
+    if(!findPartition(active->label, parts, count, &p_active)) {
+        UPDATER_LOG(ERROR, PSTR("Unable to find partition info for active partition\n"));
+        return false;
+    }
+    if(!findPartition(app0->label, parts, count, &p_app0)) {
+        UPDATER_LOG(ERROR, PSTR("Unable to find partition info for first app partition\n"));
         return false;
     }
 
     if(!copyData(&p_active, &p_app0)) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to copy app0 to app1\n"));
+        UPDATER_LOG(ERROR, PSTR("Unable to copy %s to %s\n"), active->label, app0->label);
         return false;
     }
 
+    // Also validates the copied image
     if(esp_ota_set_boot_partition(app0) != ESP_OK) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to set app0 active\n"));
+        UPDATER_LOG(ERROR, PSTR("Unable to set %s active\n"), app0->label);
         return false;
     }
     return true;
 }
 
-bool AmsFirmwareUpdater::readPartition(uint8_t num, const esp_partition_info_t* partition) {
-    uint32_t pos = num * sizeof(*partition);
-    if(esp_flash_read(NULL, (uint8_t*) partition, AMS_PARTITION_TABLE_OFFSET + pos, sizeof(*partition)) != ESP_OK) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to read partition %d\n"), num);
+uint8_t AmsFirmwareUpdater::readPartitionTable(esp_partition_info_t* parts, uint8_t max) {
+    uint8_t count = 0;
+    for(uint8_t i = 0; i < max; i++) {
+        if(esp_flash_read(NULL, &parts[i], AMS_PARTITION_TABLE_OFFSET + i * sizeof(esp_partition_info_t), sizeof(esp_partition_info_t)) != ESP_OK) {
+            UPDATER_LOG(ERROR, PSTR("Unable to read partition %d\n"), i);
+            return 0;
+        }
+        if(parts[i].magic != ESP_PARTITION_MAGIC) {
+            break;
+        }
+        count++;
+    }
+    return count;
+}
+
+void AmsFirmwareUpdater::logPartitionTable(const esp_partition_info_t* parts, uint8_t count) {
+    for(uint8_t i = 0; i < count; i++) {
+        UPDATER_LOG(INFO, PSTR("Partition %d: %-8.16s type %d:%02X, offset 0x%06X, size 0x%06X\n"), i, (const char*) parts[i].label, parts[i].type, parts[i].subtype, parts[i].pos.offset, parts[i].pos.size);
+    }
+}
+
+bool AmsFirmwareUpdater::findPartition(const char* label, const esp_partition_info_t* parts, uint8_t count, esp_partition_info_t* info) {
+    for(uint8_t i = 0; i < count; i++) {
+        if(strncmp((const char*) parts[i].label, label, sizeof(parts[i].label)) == 0) {
+            memcpy(info, &parts[i], sizeof(esp_partition_info_t));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AmsFirmwareUpdater::hasLargeEnoughAppPartitions(const esp_partition_info_t* parts, uint8_t count) {
+    if(count < 4) return false;
+    const esp_partition_info_t& app0 = parts[2];
+    const esp_partition_info_t& app1 = parts[3];
+    return app0.type == ESP_PARTITION_TYPE_APP && app0.subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0 && app0.pos.size >= AMS_PARTITION_APP_SIZE
+        && app1.type == ESP_PARTITION_TYPE_APP && app1.subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1 && app1.pos.size >= AMS_PARTITION_APP_SIZE;
+}
+
+bool AmsFirmwareUpdater::canMigratePartitionTable(const esp_partition_info_t* parts, uint8_t count) {
+    // The layout of the Arduino default partition table
+    const uint8_t expected[6][2] = {
+        { ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS },
+        { ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA },
+        { ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0 },
+        { ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1 },
+        { ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS },
+        { ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP },
+    };
+    if(count < 6) {
+        UPDATER_LOG(WARNING, PSTR("Cannot migrate: %d partitions, expected 6\n"), count);
+        return false;
+    }
+    for(uint8_t i = 0; i < 6; i++) {
+        if(parts[i].type != expected[i][0] || parts[i].subtype != expected[i][1]) {
+            UPDATER_LOG(WARNING, PSTR("Cannot migrate: partition %d is type %d:%02X, expected %d:%02X\n"), i, parts[i].type, parts[i].subtype, expected[i][0], expected[i][1]);
+            return false;
+        }
+    }
+    // The new app partitions and LittleFS are laid out from the end of otadata to the start of coredump
+    for(uint8_t i = 1; i < 5; i++) {
+        if(parts[i].pos.offset + parts[i].pos.size != parts[i+1].pos.offset) {
+            UPDATER_LOG(WARNING, PSTR("Cannot migrate: partition %d does not start where partition %d ends\n"), i+1, i);
+            return false;
+        }
+    }
+    uint32_t available = parts[5].pos.offset - parts[2].pos.offset;
+    uint32_t needed = (AMS_PARTITION_APP_SIZE * 2) + AMS_PARTITION_MIN_SPIFFS_SIZE;
+    if(available < needed) {
+        UPDATER_LOG(WARNING, PSTR("Cannot migrate: %lu bytes for apps and LittleFS, need %lu\n"), available, needed);
         return false;
     }
     return true;
 }
 
-bool AmsFirmwareUpdater::writePartition(uint8_t num, const esp_partition_info_t* partition) {
-    uint32_t pos = num * sizeof(*partition);
-    if(esp_flash_write(NULL, (uint8_t*) partition, AMS_PARTITION_TABLE_OFFSET + pos, sizeof(*partition)) != ESP_OK) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to write partition %d\n"), num);
+bool AmsFirmwareUpdater::hasTwoSpiffs(const esp_partition_info_t* parts, uint8_t count) {
+    uint8_t spiffs = 0;
+    for(uint8_t i = 0; i < count; i++) {
+        if(parts[i].type == ESP_PARTITION_TYPE_DATA && parts[i].subtype == ESP_PARTITION_SUBTYPE_DATA_SPIFFS) {
+            spiffs++;
+        }
+    }
+    return spiffs == 2;
+}
+
+bool AmsFirmwareUpdater::spiffsOnCorrectLocation(const esp_partition_info_t* parts, uint8_t count) {
+    if(count < 3) return false;
+    uint32_t expectedOffset = parts[2].pos.offset + AMS_PARTITION_APP_SIZE + AMS_PARTITION_APP_SIZE;
+    for(uint8_t i = 0; i < count; i++) {
+        if(parts[i].type == ESP_PARTITION_TYPE_DATA && parts[i].subtype == ESP_PARTITION_SUBTYPE_DATA_SPIFFS && parts[i].pos.offset == expectedOffset) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AmsFirmwareUpdater::isPartitionTableSane(const esp_partition_info_t* parts, uint8_t count) {
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    uint32_t flashSize = ESP.getFlashChipSize();
+    uint32_t previousEnd = AMS_PARTITION_TABLE_OFFSET + ESP_PARTITION_TABLE_MAX_LEN;
+    bool keepsRunningApp = false;
+    for(uint8_t i = 0; i < count; i++) {
+        const esp_partition_info_t& p = parts[i];
+        if(p.magic != ESP_PARTITION_MAGIC || p.pos.size == 0 || p.pos.offset < previousEnd || p.pos.offset + p.pos.size > flashSize
+            || (p.type == ESP_PARTITION_TYPE_APP && p.pos.offset % 0x10000 != 0)) {
+            UPDATER_LOG(ERROR, PSTR("Refusing to write partition table: partition %d (%.16s) at 0x%06X with size 0x%06X is invalid\n"), i, (const char*) p.label, p.pos.offset, p.pos.size);
+            return false;
+        }
+        if(running != NULL && p.type == ESP_PARTITION_TYPE_APP && p.subtype == running->subtype && p.pos.offset == running->address && p.pos.size >= running->size) {
+            keepsRunningApp = true;
+        }
+        previousEnd = p.pos.offset + p.pos.size;
+    }
+    if(!keepsRunningApp) {
+        UPDATER_LOG(ERROR, PSTR("Refusing to write partition table without the running app partition\n"));
         return false;
     }
     return true;
+}
+
+bool AmsFirmwareUpdater::writePartitionTable(const esp_partition_info_t* parts, uint8_t count) {
+    size_t length = count * sizeof(esp_partition_info_t);
+    if(count == 0 || length + sizeof(esp_partition_info_t) > ESP_PARTITION_TABLE_MAX_LEN || buf == NULL) {
+        return false;
+    }
+    if(!isPartitionTableSane(parts, count)) {
+        return false;
+    }
+    UPDATER_LOG(INFO, PSTR("Writing partition table\n"));
+    logPartitionTable(parts, count);
+
+    // The whole table and its MD5 entry are prepared in RAM, so the table sector is erased and written in one go
+    memset(buf, 0xFF, UPDATE_BUF_SIZE);
+    memcpy(buf, parts, length);
+    MD5Builder md5;
+    md5.begin();
+    md5.add(buf, length);
+    md5.calculate();
+    uint16_t md5Magic = ESP_PARTITION_MAGIC_MD5;
+    memcpy(buf + length, &md5Magic, sizeof(md5Magic));
+    md5.getBytes(buf + length + ESP_PARTITION_MD5_OFFSET);
+    size_t tableLength = length + sizeof(esp_partition_info_t);
+
+    for(uint8_t attempt = 1; attempt <= 3; attempt++) {
+        esp_err_t err = esp_flash_erase_region(NULL, AMS_PARTITION_TABLE_OFFSET, UPDATE_BUF_SIZE);
+        if(err == ESP_OK) {
+            err = esp_flash_write(NULL, buf, AMS_PARTITION_TABLE_OFFSET, tableLength);
+        }
+        if(err == ESP_OK) {
+            bool verified = true;
+            uint8_t readBack[sizeof(esp_partition_info_t)];
+            for(size_t pos = 0; pos < tableLength && verified; pos += sizeof(readBack)) {
+                verified = esp_flash_read(NULL, readBack, AMS_PARTITION_TABLE_OFFSET + pos, sizeof(readBack)) == ESP_OK
+                    && memcmp(readBack, buf + pos, sizeof(readBack)) == 0;
+            }
+            if(verified) {
+                return true;
+            }
+            UPDATER_LOG(ERROR, PSTR("Partition table did not verify after writing (attempt %d)\n"), attempt);
+        } else {
+            UPDATER_LOG(ERROR, PSTR("Unable to write partition table: %s (attempt %d)\n"), esp_err_to_name(err), attempt);
+        }
+    }
+    return false;
 }
 
 bool AmsFirmwareUpdater::copyData(const esp_partition_info_t* src, esp_partition_info_t* dst, bool eraseFirst) {
@@ -690,7 +894,7 @@ bool AmsFirmwareUpdater::verifyChecksum() {
     while( lengthLeft > 0) {
         size_t bytes = (lengthLeft < UPDATE_BUF_SIZE) ? lengthLeft : UPDATE_BUF_SIZE;
         if(esp_partition_read(partition, offset, buf, bytes) != ESP_OK) {
-            updateStatus.errorCode = AMS_UPDATE_ERR_READ;
+            setError(AMS_UPDATE_ERR_READ);
             #if defined(AMS_REMOTE_DEBUG)
             if (debugger->isActive(RemoteDebug::ERROR))
             #endif
@@ -716,113 +920,6 @@ bool AmsFirmwareUpdater::verifyChecksum() {
     }
 }
 
-bool AmsFirmwareUpdater::findPartition(const char* label, const esp_partition_info_t* info) {
-    for(uint8_t i = 0; i < 10; i++) {
-        uint16_t size = sizeof(*info);
-        uint32_t pos = i * size;
-        readPartition(i, info);
-        if(info->magic == ESP_PARTITION_MAGIC) {
-            if(strcmp((const char*) info->label, label) == 0) {
-                return true;
-            }
-        } else {
-            return false;
-        }
-    }
-
-}
-
-bool AmsFirmwareUpdater::hasLargeEnoughAppPartitions() {
-    esp_partition_info_t part;
-    readPartition(2, &part);
-    if(part.magic != ESP_PARTITION_MAGIC || part.type != ESP_PARTITION_TYPE_APP, part.subtype != ESP_PARTITION_SUBTYPE_APP_OTA_0 || part.pos.size < AMS_PARTITION_APP_SIZE)
-        return false;
-
-    readPartition(3, &part);
-    if(part.magic != ESP_PARTITION_MAGIC || part.type != ESP_PARTITION_TYPE_APP, part.subtype != ESP_PARTITION_SUBTYPE_APP_OTA_1 || part.pos.size < AMS_PARTITION_APP_SIZE)
-        return false;
-
-    return true;
-}
-
-bool AmsFirmwareUpdater::canMigratePartitionTable() {
-    size_t appAndSpiffs = 0;
-    esp_partition_info_t part;
-    readPartition(0, &part);
-    if(part.magic != ESP_PARTITION_MAGIC || part.type != ESP_PARTITION_TYPE_DATA, part.subtype != ESP_PARTITION_SUBTYPE_DATA_NVS)
-        return false;
-
-    readPartition(1, &part);
-    if(part.magic != ESP_PARTITION_MAGIC || part.type != ESP_PARTITION_TYPE_DATA, part.subtype != ESP_PARTITION_SUBTYPE_DATA_OTA)
-        return false;
-
-    readPartition(2, &part);
-    if(part.magic != ESP_PARTITION_MAGIC || part.type != ESP_PARTITION_TYPE_APP, part.subtype != ESP_PARTITION_SUBTYPE_APP_OTA_0)
-        return false;
-    appAndSpiffs += part.pos.size;
-
-    readPartition(3, &part);
-    if(part.magic != ESP_PARTITION_MAGIC || part.type != ESP_PARTITION_TYPE_APP, part.subtype != ESP_PARTITION_SUBTYPE_APP_OTA_1)
-        return false;
-    appAndSpiffs += part.pos.size;
-
-    readPartition(4, &part);
-    if(part.magic != ESP_PARTITION_MAGIC || part.type != ESP_PARTITION_TYPE_DATA, part.subtype != ESP_PARTITION_SUBTYPE_DATA_SPIFFS)
-        return false;
-    appAndSpiffs += part.pos.size;
-
-    readPartition(5, &part);
-    if(part.magic != ESP_PARTITION_MAGIC || part.type != ESP_PARTITION_TYPE_DATA, part.subtype != ESP_PARTITION_SUBTYPE_DATA_COREDUMP)
-        return false;
-
-    if(appAndSpiffs < (AMS_PARTITION_APP_SIZE * 2) + AMS_PARTITION_MIN_SPIFFS_SIZE)
-        return false;
-
-    return true;
-
-}
-
-bool AmsFirmwareUpdater::hasTwoSpiffs() {
-    uint8_t count = 0;
-    esp_partition_info_t part;
-    for(uint8_t i = 0; i < 10; i++) {
-        uint16_t size = sizeof(part);
-        uint32_t pos = i * size;
-        readPartition(i, &part);
-        if(part.magic == ESP_PARTITION_MAGIC) {
-            if(part.type == ESP_PARTITION_TYPE_DATA && part.subtype == ESP_PARTITION_SUBTYPE_DATA_SPIFFS) {
-                count++;
-            }
-        } else {
-            break;
-        }
-    }
-    return count == 2;
-}
-
-bool AmsFirmwareUpdater::spiffsOnCorrectLocation() {
-    esp_partition_info_t p_app0;
-    readPartition(2, &p_app0);
-
-    uint32_t expectedOffset = p_app0.pos.offset + AMS_PARTITION_APP_SIZE + AMS_PARTITION_APP_SIZE;
-
-    esp_partition_info_t part;
-    for(uint8_t i = 0; i < 10; i++) {
-        uint16_t size = sizeof(part);
-        uint32_t pos = i * size;
-        readPartition(i, &part);
-        if(part.magic == ESP_PARTITION_MAGIC) {
-            if(part.type == ESP_PARTITION_TYPE_DATA && part.subtype == ESP_PARTITION_SUBTYPE_DATA_SPIFFS && part.pos.offset == expectedOffset) {
-                return true;
-            }
-        } else {
-            break;
-        }
-    }
-
-    return false;
-}
-
 bool AmsFirmwareUpdater::hasFiles() {
     if(!LittleFS.begin()) return false;
     if(LittleFS.exists(FILE_MQTT_CA)) return true;
@@ -835,136 +932,51 @@ bool AmsFirmwareUpdater::hasFiles() {
     return false;
 }
 
-bool AmsFirmwareUpdater::clearPartitionTable() {
-    esp_err_t p_erase_err = esp_flash_erase_region(NULL, AMS_PARTITION_TABLE_OFFSET, 4096);
-    if(p_erase_err != ESP_OK) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to erase partition table (%d)\n"), p_erase_err);
-        return false;
-    }
-    return true;
-}
+bool AmsFirmwareUpdater::writePartitionTableWithSpiffsAtOldAndApp1(const esp_partition_info_t* parts, uint8_t count) {
+    UPDATER_LOG(INFO, PSTR("Writing partition table with LittleFS at old location and app1\n"));
+    if(count < 6) return false;
 
-bool AmsFirmwareUpdater::writeNewPartitionChecksum(uint8_t num) {
-    #if defined(AMS_REMOTE_DEBUG)
-    if (debugger->isActive(RemoteDebug::INFO))
-    #endif
-    debugger->printf_P(PSTR("Creating MD5 for partition table\n"));
+    esp_partition_info_t table[6];
+    memcpy(table, parts, sizeof(table));
+    esp_partition_info_t& p_app1 = table[3];
+    esp_partition_info_t& p_spiffs = table[4];
 
-    memset(buf, 0, UPDATE_BUF_SIZE);
-    MD5Builder md5;
-    md5.begin();
-
-    esp_partition_info_t part, p_null;
-    memset(&p_null, 0, sizeof(p_null));
-    uint32_t md5pos = num * sizeof(part);
-    for(uint8_t i = 0; i < num; i++) {
-        uint16_t size = sizeof(part);
-        uint32_t pos = i * size;
-        readPartition(i, &part);
-        if(part.magic == ESP_PARTITION_MAGIC) {
-            #if defined(AMS_REMOTE_DEBUG)
-            if (debugger->isActive(RemoteDebug::INFO))
-            #endif
-            debugger->printf_P(PSTR("Partition %d, magic: %04X, offset: %X, size: %d, type: %d:%d, label: %s, flags: %04X\n"), i, part.magic, part.pos.offset, part.pos.size, part.type, part.subtype, part.label, part.flags);            
-            md5.add((uint8_t*) &part, sizeof(part));
-        } else {
-            #if defined(AMS_REMOTE_DEBUG)
-            if (debugger->isActive(RemoteDebug::WARNING))
-            #endif
-            debugger->printf_P(PSTR("Overwriting invalid partition at %d\n"), i);
-            writePartition(i, &p_null);
-        }
-    }
-
-    md5.calculate();
-    md5.getChars((char*) buf);
-    #if defined(AMS_REMOTE_DEBUG)
-    if (debugger->isActive(RemoteDebug::DEBUG))
-    #endif
-    debugger->printf_P(PSTR("Writing MD5 %s to position %d\n"), buf, md5pos);
-
-    // Writing MD5 header and MD5 sum
-    part.magic = ESP_PARTITION_MAGIC_MD5;
-    if(esp_flash_write(NULL, (uint8_t*) &part, AMS_PARTITION_TABLE_OFFSET + md5pos, 2) != ESP_OK) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to write md5 header\n"));
-        return false;
-    }
-    md5.getBytes((uint8_t*) buf);
-    if(esp_flash_write(NULL, buf, AMS_PARTITION_TABLE_OFFSET + md5pos + ESP_PARTITION_MD5_OFFSET, ESP_ROM_MD5_DIGEST_LEN) != ESP_OK) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to write md5\n"));
-        return false;
-    }
-    return true;
-}
-
-bool AmsFirmwareUpdater::writePartitionTableWithSpiffsAtOldAndApp1() {
-    #if defined(AMS_REMOTE_DEBUG)
-    if (debugger->isActive(RemoteDebug::INFO))
-    #endif
-    debugger->printf_P(PSTR("Writing partition table with LittleFS at old location and app1\n"));
-
-    esp_partition_info_t p_nvs, p_ota, p_app0, p_app1, p_spiffs, p_coredump;
-    readPartition(0, &p_nvs);
-    readPartition(1, &p_ota);
-    readPartition(2, &p_app0);
-    readPartition(3, &p_app1);
-    readPartition(4, &p_spiffs);
-    readPartition(5, &p_coredump);
-
-    memset(p_app1.label, 0, 16);
-	memcpy_P(p_app1.label, PSTR("tmpfs"), 5);
+    memset(p_app1.label, 0, sizeof(p_app1.label));
+    memcpy(p_app1.label, "tmpfs", 5);
     p_app1.type = ESP_PARTITION_TYPE_DATA;
     p_app1.subtype = ESP_PARTITION_SUBTYPE_DATA_SPIFFS;
 
-    memset(p_spiffs.label, 0, 16);
-	memcpy_P(p_spiffs.label, PSTR("oldfs"), 5);
+    memset(p_spiffs.label, 0, sizeof(p_spiffs.label));
+    memcpy(p_spiffs.label, "oldfs", 5);
 
-
-    clearPartitionTable();
-    if(!writePartition(0, &p_nvs)) return false;
-    if(!writePartition(1, &p_ota)) return false;
-    if(!writePartition(2, &p_app0)) return false;
-    if(!writePartition(3, &p_app1)) return false;
-    if(!writePartition(4, &p_spiffs)) return false;
-    if(!writePartition(5, &p_coredump)) return false;
-    if(!writeNewPartitionChecksum(6)) return false;
+    if(!writePartitionTable(table, 6)) return false;
 
     // Clearing app1 partition
     if(esp_flash_erase_region(NULL, p_app1.pos.offset, p_app1.pos.size) != ESP_OK) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to erase app1\n"));
+        UPDATER_LOG(ERROR, PSTR("Unable to erase app1\n"));
     }
 
     return true;
 }
 
-bool AmsFirmwareUpdater::writePartitionTableWithSpiffsAtApp1AndNew() {
-    #if defined(AMS_REMOTE_DEBUG)
-    if (debugger->isActive(RemoteDebug::INFO))
-    #endif
-    debugger->printf_P(PSTR("Writing partition table with LittleFS at app1 and new location\n"));
+bool AmsFirmwareUpdater::writePartitionTableWithSpiffsAtApp1AndNew(const esp_partition_info_t* parts, uint8_t count) {
+    UPDATER_LOG(INFO, PSTR("Writing partition table with LittleFS at app1 and new location\n"));
+    if(count < 6) return false;
 
-    esp_partition_info_t p_nvs, p_ota, p_app0, p_app1, p_dummy, p_spiffs, p_coredump;
-    readPartition(0, &p_nvs);
-    readPartition(1, &p_ota);
-    readPartition(2, &p_app0);
-    readPartition(3, &p_app1);
-    readPartition(4, &p_spiffs);
-    readPartition(5, &p_coredump);
+    // parts holds nvs, otadata, app0, tmpfs (old app1), oldfs and coredump
+    esp_partition_info_t table[7];
+    memset(table, 0, sizeof(table));
+    memcpy(&table[0], &parts[0], 4 * sizeof(esp_partition_info_t));
+    memcpy(&table[5], &parts[4], sizeof(esp_partition_info_t));
+    memcpy(&table[6], &parts[5], sizeof(esp_partition_info_t));
+    const esp_partition_info_t& p_app0 = table[2];
+    const esp_partition_info_t& p_app1 = table[3];
+    esp_partition_info_t& p_dummy = table[4];
+    esp_partition_info_t& p_spiffs = table[5];
+    const esp_partition_info_t& p_coredump = table[6];
 
-    memset(p_spiffs.label, 0, 16);
-	memcpy_P(p_spiffs.label, PSTR("newfs"), 5);
+    memset(p_spiffs.label, 0, sizeof(p_spiffs.label));
+    memcpy(p_spiffs.label, "newfs", 5);
     p_spiffs.pos.offset = p_app0.pos.offset + AMS_PARTITION_APP_SIZE + AMS_PARTITION_APP_SIZE;
     p_spiffs.pos.size = p_coredump.pos.offset - p_spiffs.pos.offset;
 
@@ -974,50 +986,33 @@ bool AmsFirmwareUpdater::writePartitionTableWithSpiffsAtApp1AndNew() {
     p_dummy.pos.offset = p_app1.pos.offset + p_app1.pos.size;
     p_dummy.pos.size = p_spiffs.pos.offset - p_dummy.pos.offset;
     p_dummy.flags = p_app0.flags;
-    memset(p_dummy.label, 0, 16);
-    memcpy_P(p_dummy.label, PSTR("dummy"), 5);
+    memcpy(p_dummy.label, "dummy", 5);
 
-    clearPartitionTable();
-    if(!writePartition(0, &p_nvs)) return false;
-    if(!writePartition(1, &p_ota)) return false;
-    if(!writePartition(2, &p_app0)) return false;
-    if(!writePartition(3, &p_app1)) return false;
-    if(!writePartition(4, &p_dummy)) return false;
-    if(!writePartition(5, &p_spiffs)) return false;
-    if(!writePartition(6, &p_coredump)) return false;
-    if(!writeNewPartitionChecksum(7)) return false;
+    if(!writePartitionTable(table, 7)) return false;
 
     // Clearing dummy partition
     if(esp_flash_erase_region(NULL, p_dummy.pos.offset, p_dummy.pos.size) != ESP_OK) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to erase dummy partition\n"));
+        UPDATER_LOG(ERROR, PSTR("Unable to erase dummy partition\n"));
     }
 
     // Clearing spiffs partition
     if(esp_flash_erase_region(NULL, p_spiffs.pos.offset, p_spiffs.pos.size) != ESP_OK) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to erase spiffs partition\n"));
+        UPDATER_LOG(ERROR, PSTR("Unable to erase spiffs partition\n"));
     }
 
     return true;
 }
 
-bool AmsFirmwareUpdater::writePartitionTableFinal() {
-    esp_partition_info_t p_nvs, p_ota, p_app0, p_app1, p_spiffs, p_coredump;
-    readPartition(0, &p_nvs);
-    readPartition(1, &p_ota);
-    readPartition(2, &p_app0);
-    readPartition(3, &p_app1);
-    readPartition(4, &p_spiffs);
+bool AmsFirmwareUpdater::writePartitionTableFinal(const esp_partition_info_t* parts, uint8_t count) {
+    if(count < 6) return false;
+    esp_partition_info_t p_nvs = parts[0], p_ota = parts[1], p_app0 = parts[2], p_app1 = parts[3], p_spiffs = parts[4], p_coredump;
     if(p_spiffs.subtype != ESP_PARTITION_SUBTYPE_DATA_SPIFFS) {
-        readPartition(5, &p_spiffs);
-        readPartition(6, &p_coredump);
+        // Migrating with files: index 4 is the dummy partition
+        if(count < 7) return false;
+        p_spiffs = parts[5];
+        p_coredump = parts[6];
     } else {
-        readPartition(5, &p_coredump);
+        p_coredump = parts[5];
     }
 
     p_app0.magic = ESP_PARTITION_MAGIC;
@@ -1044,41 +1039,26 @@ bool AmsFirmwareUpdater::writePartitionTableFinal() {
     memset(p_app1.label, 0, 16);
     memset(p_spiffs.label, 0, 16);
 
-    memcpy_P(p_app0.label, PSTR("app0"), 4);
-    memcpy_P(p_app1.label, PSTR("app1"), 4);
-    memcpy_P(p_spiffs.label, PSTR("spiffs"), 6);
+    memcpy(p_app0.label, "app0", 4);
+    memcpy(p_app1.label, "app1", 4);
+    memcpy(p_spiffs.label, "spiffs", 6);
 
-    clearPartitionTable();
-    if(!writePartition(0, &p_nvs)) return false;
-    if(!writePartition(1, &p_ota)) return false;
-    if(!writePartition(2, &p_app0)) return false;
-    if(!writePartition(3, &p_app1)) return false;
-    if(!writePartition(4, &p_spiffs)) return false;
-    if(!writePartition(5, &p_coredump)) return false;
-    if(!writeNewPartitionChecksum(6)) return false;
+    esp_partition_info_t table[6] = { p_nvs, p_ota, p_app0, p_app1, p_spiffs, p_coredump };
+    if(!writePartitionTable(table, 6)) return false;
 
     // Clearing app1 partition
     if(esp_flash_erase_region(NULL, p_app1.pos.offset, p_app1.pos.size) != ESP_OK) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to erase app1 partition\n"));
+        UPDATER_LOG(ERROR, PSTR("Unable to erase app1 partition\n"));
     }
 
     // Recreating image header on app1, just by copying from app0
     esp_image_header_t h_app0;
     if(esp_flash_read(NULL, buf, p_app0.pos.offset, sizeof(&h_app0)) == ESP_OK) {
         if(esp_flash_write(NULL, buf, p_app1.pos.offset, sizeof(&h_app0)) != ESP_OK) {
-            #if defined(AMS_REMOTE_DEBUG)
-            if (debugger->isActive(RemoteDebug::ERROR))
-            #endif
-            debugger->printf_P(PSTR("Unable to write header to app1\n"));
+            UPDATER_LOG(ERROR, PSTR("Unable to write header to app1\n"));
         }
     } else {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("Unable to read header from app0\n"));
+        UPDATER_LOG(ERROR, PSTR("Unable to read header from app0\n"));
     }
 
     return true;
@@ -1168,42 +1148,34 @@ bool AmsFirmwareUpdater::moveLittleFsFromApp1ToNew() {
 }
 #elif defined(ESP8266)
 uintptr_t AmsFirmwareUpdater::getFirmwareUpdateStart() {
-    return (AMS_FLASH_SKETCH_SIZE + FLASH_SECTOR_SIZE - 1) & (~(FLASH_SECTOR_SIZE - 1));
+    return AMS_FLASH_OTA_START;
+}
+
+uint32_t AmsFirmwareUpdater::getMaxFirmwareSize() {
+    uint32_t start = getFirmwareUpdateStart();
+    if(FS_PHYS_ADDR <= start) return 0;
+    return min((uint32_t) AMS_FLASH_MAX_SKETCH_SIZE, (uint32_t) (FS_PHYS_ADDR - start));
 }
 
 bool AmsFirmwareUpdater::isFlashReadyForNextUpdateVersion(uint32_t size) {
-    #if defined(AMS_REMOTE_DEBUG)
-    if (debugger->isActive(RemoteDebug::INFO))
-    #endif
-    debugger->printf_P(PSTR("Checking if we can upgrade\n"));
+    UPDATER_LOG(INFO, PSTR("Checking if we can upgrade\n"));
 
-    if(FS_PHYS_ADDR < (getFirmwareUpdateStart() + AMS_FLASH_SKETCH_SIZE)) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("No room for OTA update\n"));
+    uint32_t max = getMaxFirmwareSize();
+    if(max == 0) {
+        UPDATER_LOG(ERROR, PSTR("No room for OTA update\n"));
         return false;
     }
 
     if(!ESP.checkFlashConfig(false)) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("checkFlashConfig failed\n"));
+        UPDATER_LOG(ERROR, PSTR("checkFlashConfig failed\n"));
         return false;
     }
 
-    if(size > AMS_FLASH_SKETCH_SIZE) {
-        #if defined(AMS_REMOTE_DEBUG)
-        if (debugger->isActive(RemoteDebug::ERROR))
-        #endif
-        debugger->printf_P(PSTR("New firmware does not fit flash\n"));
+    if(size > max) {
+        UPDATER_LOG(ERROR, PSTR("Firmware of %lu bytes does not fit, room for %lu\n"), size, max);
         return false;
     }
-    #if defined(AMS_REMOTE_DEBUG)
-    if (debugger->isActive(RemoteDebug::INFO))
-    #endif
-    debugger->printf_P(PSTR("Ready for next update version\n"));
+    UPDATER_LOG(INFO, PSTR("Ready for next update version\n"));
     return true;
 }
 
@@ -1214,6 +1186,11 @@ bool AmsFirmwareUpdater::writeBufferToFlash() {
     debugger->printf_P(PSTR("Writing buffer to flash\n"));
     yield();
     uint32_t offset = updateStatus.block_position * UPDATE_BUF_SIZE;
+    if(offset + UPDATE_BUF_SIZE > getMaxFirmwareSize()) {
+        UPDATER_LOG(ERROR, PSTR("Firmware does not fit, room for %lu bytes\n"), getMaxFirmwareSize());
+        setError(AMS_UPDATE_ERR_TOO_LARGE);
+        return false;
+    }
     uintptr_t currentAddress = getFirmwareUpdateStart() + offset;
     uint32_t sector = currentAddress/FLASH_SECTOR_SIZE;
 
@@ -1228,7 +1205,7 @@ bool AmsFirmwareUpdater::writeBufferToFlash() {
             if (debugger->isActive(RemoteDebug::ERROR))
             #endif
             debugger->printf_P(PSTR("flashEraseSector(%lu) failed\n"), sector);
-            updateStatus.errorCode = AMS_UPDATE_ERR_ERASE;
+            setError(AMS_UPDATE_ERR_ERASE);
             return false;
         }
     }
@@ -1243,7 +1220,7 @@ bool AmsFirmwareUpdater::writeBufferToFlash() {
         if (debugger->isActive(RemoteDebug::ERROR))
         #endif
         debugger->printf_P(PSTR("flashWrite(%lu, buf, %lu) failed\n"), currentAddress, UPDATE_BUF_SIZE);
-        updateStatus.errorCode = AMS_UPDATE_ERR_WRITE;
+        setError(AMS_UPDATE_ERR_WRITE);
         return false;
     }
     updateStatus.block_position++;
@@ -1259,7 +1236,7 @@ bool AmsFirmwareUpdater::verifyChecksum() {
         size_t bytes = (lengthLeft < UPDATE_BUF_SIZE) ? lengthLeft : UPDATE_BUF_SIZE;
         uintptr_t currentAddress = getFirmwareUpdateStart() + offset;
         if(!ESP.flashRead(currentAddress, buf, bytes)) {
-            updateStatus.errorCode = AMS_UPDATE_ERR_READ;
+            setError(AMS_UPDATE_ERR_READ);
             #if defined(AMS_REMOTE_DEBUG)
             if (debugger->isActive(RemoteDebug::ERROR))
             #endif

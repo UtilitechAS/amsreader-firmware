@@ -24,6 +24,9 @@
 #include "html/tariff_json.h"
 #include "html/firmware_html.h"
 
+// Same as WDT_TIMEOUT in AmsToMqttBridge.cpp, used to turn the watchdog back on after a failed firmware upload
+#define FIRMWARE_UPLOAD_WDT_TIMEOUT 120
+
 #if defined(ESP32)
 #include <esp_task_wdt.h>
 #include <esp_wifi.h>
@@ -1838,6 +1841,13 @@ void AmsWebServer::firmwarePost() {
 void AmsWebServer::firmwareUploadFailed(int8_t error) {
 	firmwareUploadState = FIRMWARE_UPLOAD_FAILED;
 	firmwareUploadError = error;
+	// The upload turned the watchdog off; the device keeps running, so turn it back on
+	#if defined(ESP32)
+		esp_task_wdt_init(FIRMWARE_UPLOAD_WDT_TIMEOUT, true);
+		esp_task_wdt_add(NULL);
+	#elif defined(ESP8266)
+		ESP.wdtEnable(FIRMWARE_UPLOAD_WDT_TIMEOUT * 1000);
+	#endif
 	#if defined(AMS_REMOTE_DEBUG)
 	if (debugger->isActive(RemoteDebug::ERROR))
 	#endif

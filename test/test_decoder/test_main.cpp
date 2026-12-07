@@ -82,6 +82,8 @@ void test_encrypted_framing_no_key(void);
 void test_encrypted_decode_without_authkey(void);
 // defined in test_plaintext_with_key.cpp
 void test_plaintext_dsmr_with_key_does_not_overflow(void);
+// defined in test_encrypted_dsmr.cpp
+void test_encrypted_dsmr_block_may_contain_end_marker(void);
 // defined in test_malformed.cpp
 void test_iec_long_octet_string_is_cut_to_fit(void);
 void test_iec_walk_stays_inside_payload(void);
@@ -98,6 +100,7 @@ void test_hdlc_reassembled_data_must_fit_caller_buffer(void);
 void test_mbus_reassembled_data_must_fit_caller_buffer(void);
 void test_dsmr_terminator_stays_inside_buffer(void);
 void test_dsmr_encrypted_without_body_is_rejected(void);
+void test_dsmr_encrypted_body_longer_than_any_buffer_is_incomplete(void);
 // defined in test_stale_counter.cpp
 void test_stale_fixture_pair_is_identical(void);
 void test_stale_detector_flags_repeat_only(void);
@@ -139,6 +142,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_encrypted_framing_no_key);
     RUN_TEST(test_encrypted_decode_without_authkey);
     RUN_TEST(test_plaintext_dsmr_with_key_does_not_overflow);
+    RUN_TEST(test_encrypted_dsmr_block_may_contain_end_marker);
     RUN_TEST(test_iec_long_octet_string_is_cut_to_fit);
     RUN_TEST(test_iec_walk_stays_inside_payload);
     RUN_TEST(test_iec_truncated_kaifa_list);
@@ -154,6 +158,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_mbus_reassembled_data_must_fit_caller_buffer);
     RUN_TEST(test_dsmr_terminator_stays_inside_buffer);
     RUN_TEST(test_dsmr_encrypted_without_body_is_rejected);
+    RUN_TEST(test_dsmr_encrypted_body_longer_than_any_buffer_is_incomplete);
     RUN_TEST(test_stale_fixture_pair_is_identical);
     RUN_TEST(test_stale_detector_flags_repeat_only);
     RUN_TEST(test_stale_reading_keeps_estimate_flagged);

@@ -21,6 +21,7 @@
     #define AMS_PARTITION_APP_SIZE 0x1D0000
     #define AMS_PARTITION_MIN_SPIFFS_SIZE 0x20000
     #define AMS_PARTITION_MAX_ENTRIES 10
+    #define AMS_PARTITION_COREDUMP_SIZE 0x10000
 #elif defined(ESP8266)
 	#include <ESP8266HTTPClient.h>
 
@@ -152,6 +153,8 @@ private:
 
     bool hasLargeEnoughAppPartitions(const esp_partition_info_t* parts, uint8_t count);
     bool canMigratePartitionTable(const esp_partition_info_t* parts, uint8_t count);
+    bool getCoredumpPartition(const esp_partition_info_t* parts, uint8_t count, esp_partition_info_t* coredump);
+    bool hasCoredumpPartition(const esp_partition_info_t* parts, uint8_t count);
     bool hasTwoSpiffs(const esp_partition_info_t* parts, uint8_t count);
     bool spiffsOnCorrectLocation(const esp_partition_info_t* parts, uint8_t count);
     bool hasFiles();

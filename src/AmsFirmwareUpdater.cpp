@@ -577,6 +577,11 @@ bool AmsFirmwareUpdater::activateNewFirmware() {
  *
  * Without files to keep, step 4 follows step 1 directly. The device does not boot without a valid
  * table, so every table is checked before it is written, written in one go and read back.
+ *
+ * Firmware up to early v2.2.x was flashed with a table without coredump, where LittleFS runs to the
+ * end of flash. Those get a coredump partition at the end of the old LittleFS once its files are
+ * copied away (step 3), or in step 4 when there are no files to keep, so they end up with the same
+ * layout as devices that had one.
  */
 bool AmsFirmwareUpdater::relocateOrRepartitionIfNecessary() {
     const esp_partition_t* active = esp_ota_get_running_partition();
@@ -713,7 +718,7 @@ bool AmsFirmwareUpdater::hasLargeEnoughAppPartitions(const esp_partition_info_t*
 }
 
 bool AmsFirmwareUpdater::canMigratePartitionTable(const esp_partition_info_t* parts, uint8_t count) {
-    // The layout of the Arduino default partition table
+    // The layout of the Arduino default partition table. Old releases had no coredump partition.
     const uint8_t expected[6][2] = {
         { ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS },
         { ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA },
@@ -722,30 +727,72 @@ bool AmsFirmwareUpdater::canMigratePartitionTable(const esp_partition_info_t* pa
         { ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS },
         { ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP },
     };
-    if(count < 6) {
-        UPDATER_LOG(WARNING, PSTR("Cannot migrate: %d partitions, expected 6\n"), count);
+    if(count < 5) {
+        UPDATER_LOG(WARNING, PSTR("Cannot migrate: %d partitions, expected 5 or 6\n"), count);
         return false;
     }
-    for(uint8_t i = 0; i < 6; i++) {
+    uint8_t checked = count == 5 ? 5 : 6;
+    for(uint8_t i = 0; i < checked; i++) {
         if(parts[i].type != expected[i][0] || parts[i].subtype != expected[i][1]) {
             UPDATER_LOG(WARNING, PSTR("Cannot migrate: partition %d is type %d:%02X, expected %d:%02X\n"), i, parts[i].type, parts[i].subtype, expected[i][0], expected[i][1]);
             return false;
         }
     }
     // The new app partitions and LittleFS are laid out from the end of otadata to the start of coredump
-    for(uint8_t i = 1; i < 5; i++) {
+    for(uint8_t i = 1; i < checked - 1; i++) {
         if(parts[i].pos.offset + parts[i].pos.size != parts[i+1].pos.offset) {
             UPDATER_LOG(WARNING, PSTR("Cannot migrate: partition %d does not start where partition %d ends\n"), i+1, i);
             return false;
         }
     }
-    uint32_t available = parts[5].pos.offset - parts[2].pos.offset;
+    esp_partition_info_t coredump;
+    if(!getCoredumpPartition(parts, count, &coredump)) {
+        return false;
+    }
+    uint32_t available = coredump.pos.offset - parts[2].pos.offset;
     uint32_t needed = (AMS_PARTITION_APP_SIZE * 2) + AMS_PARTITION_MIN_SPIFFS_SIZE;
     if(available < needed) {
         UPDATER_LOG(WARNING, PSTR("Cannot migrate: %lu bytes for apps and LittleFS, need %lu\n"), available, needed);
         return false;
     }
     return true;
+}
+
+/*
+ * The coredump partition of the table, or, for tables without one, a new one at the end of the last
+ * partition. That is the end of the old LittleFS, so it may only be written once the files are moved.
+ */
+bool AmsFirmwareUpdater::getCoredumpPartition(const esp_partition_info_t* parts, uint8_t count, esp_partition_info_t* coredump) {
+    if(count == 0) return false;
+    for(uint8_t i = 0; i < count; i++) {
+        if(parts[i].type == ESP_PARTITION_TYPE_DATA && parts[i].subtype == ESP_PARTITION_SUBTYPE_DATA_COREDUMP) {
+            memcpy(coredump, &parts[i], sizeof(esp_partition_info_t));
+            return true;
+        }
+    }
+    const esp_partition_info_t& last = parts[count - 1];
+    uint32_t end = last.pos.offset + last.pos.size;
+    if(last.type != ESP_PARTITION_TYPE_DATA || last.subtype != ESP_PARTITION_SUBTYPE_DATA_SPIFFS || last.pos.size < AMS_PARTITION_COREDUMP_SIZE) {
+        UPDATER_LOG(WARNING, PSTR("No coredump partition, and no LittleFS at the end to make room for one\n"));
+        return false;
+    }
+    memset(coredump, 0, sizeof(esp_partition_info_t));
+    coredump->magic = ESP_PARTITION_MAGIC;
+    coredump->type = ESP_PARTITION_TYPE_DATA;
+    coredump->subtype = ESP_PARTITION_SUBTYPE_DATA_COREDUMP;
+    coredump->pos.offset = end - AMS_PARTITION_COREDUMP_SIZE;
+    coredump->pos.size = AMS_PARTITION_COREDUMP_SIZE;
+    memcpy(coredump->label, "coredump", 8);
+    return true;
+}
+
+bool AmsFirmwareUpdater::hasCoredumpPartition(const esp_partition_info_t* parts, uint8_t count) {
+    for(uint8_t i = 0; i < count; i++) {
+        if(parts[i].type == ESP_PARTITION_TYPE_DATA && parts[i].subtype == ESP_PARTITION_SUBTYPE_DATA_COREDUMP) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool AmsFirmwareUpdater::hasTwoSpiffs(const esp_partition_info_t* parts, uint8_t count) {
@@ -934,10 +981,12 @@ bool AmsFirmwareUpdater::hasFiles() {
 
 bool AmsFirmwareUpdater::writePartitionTableWithSpiffsAtOldAndApp1(const esp_partition_info_t* parts, uint8_t count) {
     UPDATER_LOG(INFO, PSTR("Writing partition table with LittleFS at old location and app1\n"));
-    if(count < 6) return false;
+    // nvs, otadata, app0, app1, spiffs and, if the table has one, coredump. The old LittleFS keeps its size.
+    uint8_t entries = hasCoredumpPartition(parts, count) ? 6 : 5;
+    if(count < entries) return false;
 
     esp_partition_info_t table[6];
-    memcpy(table, parts, sizeof(table));
+    memcpy(table, parts, entries * sizeof(esp_partition_info_t));
     esp_partition_info_t& p_app1 = table[3];
     esp_partition_info_t& p_spiffs = table[4];
 
@@ -949,7 +998,7 @@ bool AmsFirmwareUpdater::writePartitionTableWithSpiffsAtOldAndApp1(const esp_par
     memset(p_spiffs.label, 0, sizeof(p_spiffs.label));
     memcpy(p_spiffs.label, "oldfs", 5);
 
-    if(!writePartitionTable(table, 6)) return false;
+    if(!writePartitionTable(table, entries)) return false;
 
     // Clearing app1 partition
     if(esp_flash_erase_region(NULL, p_app1.pos.offset, p_app1.pos.size) != ESP_OK) {
@@ -961,14 +1010,16 @@ bool AmsFirmwareUpdater::writePartitionTableWithSpiffsAtOldAndApp1(const esp_par
 
 bool AmsFirmwareUpdater::writePartitionTableWithSpiffsAtApp1AndNew(const esp_partition_info_t* parts, uint8_t count) {
     UPDATER_LOG(INFO, PSTR("Writing partition table with LittleFS at app1 and new location\n"));
-    if(count < 6) return false;
+    if(count < 5) return false;
 
-    // parts holds nvs, otadata, app0, tmpfs (old app1), oldfs and coredump
+    // parts holds nvs, otadata, app0, tmpfs (old app1), oldfs and, if the table has one, coredump.
+    // The files are copied out of oldfs by now, so a missing coredump can be placed at its end.
+    bool newCoredump = !hasCoredumpPartition(parts, count);
     esp_partition_info_t table[7];
     memset(table, 0, sizeof(table));
     memcpy(&table[0], &parts[0], 4 * sizeof(esp_partition_info_t));
     memcpy(&table[5], &parts[4], sizeof(esp_partition_info_t));
-    memcpy(&table[6], &parts[5], sizeof(esp_partition_info_t));
+    if(!getCoredumpPartition(parts, count, &table[6])) return false;
     const esp_partition_info_t& p_app0 = table[2];
     const esp_partition_info_t& p_app1 = table[3];
     esp_partition_info_t& p_dummy = table[4];
@@ -1000,20 +1051,25 @@ bool AmsFirmwareUpdater::writePartitionTableWithSpiffsAtApp1AndNew(const esp_par
         UPDATER_LOG(ERROR, PSTR("Unable to erase spiffs partition\n"));
     }
 
+    // A new coredump partition still holds the end of the old LittleFS
+    if(newCoredump && esp_flash_erase_region(NULL, p_coredump.pos.offset, p_coredump.pos.size) != ESP_OK) {
+        UPDATER_LOG(ERROR, PSTR("Unable to erase coredump partition\n"));
+    }
+
     return true;
 }
 
 bool AmsFirmwareUpdater::writePartitionTableFinal(const esp_partition_info_t* parts, uint8_t count) {
-    if(count < 6) return false;
+    if(count < 5) return false;
     esp_partition_info_t p_nvs = parts[0], p_ota = parts[1], p_app0 = parts[2], p_app1 = parts[3], p_spiffs = parts[4], p_coredump;
     if(p_spiffs.subtype != ESP_PARTITION_SUBTYPE_DATA_SPIFFS) {
         // Migrating with files: index 4 is the dummy partition
         if(count < 7) return false;
         p_spiffs = parts[5];
-        p_coredump = parts[6];
-    } else {
-        p_coredump = parts[5];
     }
+    // Without files to keep, a table without coredump gets one at the end of the old LittleFS
+    bool newCoredump = !hasCoredumpPartition(parts, count);
+    if(!getCoredumpPartition(parts, count, &p_coredump)) return false;
 
     p_app0.magic = ESP_PARTITION_MAGIC;
     p_app0.type = ESP_PARTITION_TYPE_APP;
@@ -1049,6 +1105,10 @@ bool AmsFirmwareUpdater::writePartitionTableFinal(const esp_partition_info_t* pa
     // Clearing app1 partition
     if(esp_flash_erase_region(NULL, p_app1.pos.offset, p_app1.pos.size) != ESP_OK) {
         UPDATER_LOG(ERROR, PSTR("Unable to erase app1 partition\n"));
+    }
+
+    if(newCoredump && esp_flash_erase_region(NULL, p_coredump.pos.offset, p_coredump.pos.size) != ESP_OK) {
+        UPDATER_LOG(ERROR, PSTR("Unable to erase coredump partition\n"));
     }
 
     // Recreating image header on app1, just by copying from app0

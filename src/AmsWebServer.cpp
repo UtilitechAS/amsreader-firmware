@@ -24,6 +24,9 @@
 #include "html/tariff_json.h"
 #include "html/firmware_html.h"
 
+// Same as WDT_TIMEOUT in AmsToMqttBridge.cpp, used to turn the watchdog back on after a failed firmware upload
+#define FIRMWARE_UPLOAD_WDT_TIMEOUT 120
+
 #if defined(ESP32)
 #include <esp_task_wdt.h>
 #include <esp_wifi.h>
@@ -1795,8 +1798,39 @@ void AmsWebServer::firmwareHtml() {
 void AmsWebServer::firmwarePost() {
 	if(!checkSecurity(1))
 		return;
-	
-	if(performRestart) {
+
+	// The response is sent here, after the whole upload has been received, and only once
+	if(firmwareUploadState == FIRMWARE_UPLOAD_DONE) {
+		firmwareUploadState = FIRMWARE_UPLOAD_NONE;
+		server.sendHeader(HEADER_LOCATION,F("/"));
+		server.send(302);
+	} else if(firmwareUploadState == FIRMWARE_UPLOAD_FAILED) {
+		firmwareUploadState = FIRMWARE_UPLOAD_NONE;
+		char message[128];
+		switch(firmwareUploadError) {
+			case FIRMWARE_UPLOAD_ERR_EXTENSION:
+				strcpy_P(message, PSTR("Invalid file extension, select a .bin file"));
+				break;
+			case AMS_UPDATE_ERR_TOO_LARGE:
+				snprintf_P(message, sizeof(message), PSTR("Firmware is too large for this device, it has room for %lu bytes"), (unsigned long) updater->getMaxFirmwareSize());
+				break;
+			case AMS_UPDATE_ERR_ERASE:
+				strcpy_P(message, PSTR("Unable to erase flash"));
+				break;
+			case AMS_UPDATE_ERR_WRITE:
+				strcpy_P(message, PSTR("Unable to write to flash"));
+				break;
+			case AMS_UPDATE_ERR_ACTIVATE:
+				strcpy_P(message, PSTR("Unable to activate new firmware, the file is not valid firmware for this device"));
+				break;
+			default:
+				snprintf_P(message, sizeof(message), PSTR("Firmware upgrade failed (%d)"), firmwareUploadError);
+				break;
+		}
+		snprintf_P(buf, BUF_SIZE_COMMON, RESPONSE_JSON, "false", message, "false");
+		server.setContentLength(strlen(buf));
+		server.send(500, MIME_JSON, buf);
+	} else if(performRestart) {
 		server.send(200);
 	} else {
 		server.sendHeader(HEADER_LOCATION,F("/firmware"));
@@ -1804,6 +1838,21 @@ void AmsWebServer::firmwarePost() {
 	}
 }
 
+void AmsWebServer::firmwareUploadFailed(int8_t error) {
+	firmwareUploadState = FIRMWARE_UPLOAD_FAILED;
+	firmwareUploadError = error;
+	// The upload turned the watchdog off; the device keeps running, so turn it back on
+	#if defined(ESP32)
+		esp_task_wdt_init(FIRMWARE_UPLOAD_WDT_TIMEOUT, true);
+		esp_task_wdt_add(NULL);
+	#elif defined(ESP8266)
+		ESP.wdtEnable(FIRMWARE_UPLOAD_WDT_TIMEOUT * 1000);
+	#endif
+	#if defined(AMS_REMOTE_DEBUG)
+	if (debugger->isActive(RemoteDebug::ERROR))
+	#endif
+	debugger->printf_P(PSTR("Firmware upload failed (%d)\n"), error);
+}
 
 void AmsWebServer::firmwareUpload() {
 	if(!checkSecurity(1))
@@ -1811,6 +1860,8 @@ void AmsWebServer::firmwareUpload() {
 
 	HTTPUpload& upload = server.upload();
 	if(upload.status == UPLOAD_FILE_START) {
+		firmwareUploadState = FIRMWARE_UPLOAD_NONE;
+		firmwareUploadError = 0;
         String filename = upload.filename;
 		if(filename.isEmpty()) {
 			#if defined(AMS_REMOTE_DEBUG)
@@ -1820,31 +1871,14 @@ void AmsWebServer::firmwareUpload() {
 			return;
 		}
         if(!filename.endsWith(F(".bin"))) {
-			#if defined(AMS_REMOTE_DEBUG)
-			if (debugger->isActive(RemoteDebug::ERROR))
-			#endif
-			debugger->printf_P(PSTR("Invalid file extension\n"));
-			snprintf_P(buf, BUF_SIZE_COMMON, RESPONSE_JSON,
-				"false",
-				"Invalid file extension",
-				"false"
-			);
-			server.setContentLength(strlen(buf));
-			server.send(500, MIME_JSON, buf);
+			firmwareUploadState = FIRMWARE_UPLOAD_FAILED;
+			firmwareUploadError = FIRMWARE_UPLOAD_ERR_EXTENSION;
 			return;
 		}
+		firmwareUploadState = FIRMWARE_UPLOAD_RUNNING;
 		if(!updater->startFirmwareUpload(upload.totalSize, "new")) {
-			#if defined(AMS_REMOTE_DEBUG)
-			if (debugger->isActive(RemoteDebug::ERROR))
-			#endif
-			debugger->printf_P(PSTR("An error has occurred while starting firmware upload\n"));
-			snprintf_P(buf, BUF_SIZE_COMMON, RESPONSE_JSON,
-				"false",
-				"Unable to start firmware upgrade",
-				"false"
-			);
-			server.setContentLength(strlen(buf));
-			server.send(500, MIME_JSON, buf);
+			firmwareUploadState = FIRMWARE_UPLOAD_FAILED;
+			firmwareUploadError = updater->getErrorCode();
 			return;
 		}
 		#if defined(ESP32)
@@ -1853,25 +1887,26 @@ void AmsWebServer::firmwareUpload() {
 		#elif defined(ESP8266)
 			ESP.wdtDisable();
 		#endif
+		return;
     }
-	
-	if(upload.currentSize > 0) {
+
+	if(firmwareUploadState != FIRMWARE_UPLOAD_RUNNING) {
+		return; // No upload, or it has already failed: the rest of the file is discarded
+	}
+
+	if(upload.status == UPLOAD_FILE_ABORTED) {
+		updater->abortFirmwareUpload();
+		firmwareUploadFailed(AMS_UPDATE_ERR_ABORTED);
+		return;
+	}
+
+	if(upload.currentSize > 0 && upload.status == UPLOAD_FILE_WRITE) {
 		#if defined(AMS_REMOTE_DEBUG)
 		if (debugger->isActive(RemoteDebug::DEBUG))
 		#endif
 		debugger->printf_P(PSTR("Writing chunk: %lu bytes\n"), upload.currentSize);
 		if(!updater->addFirmwareUploadChunk(upload.buf, upload.currentSize)) {
-			#if defined(AMS_REMOTE_DEBUG)
-			if (debugger->isActive(RemoteDebug::ERROR))
-			#endif
-			debugger->printf_P(PSTR("An error has occurred while writing firmware to flash\n"));
-			snprintf_P(buf, BUF_SIZE_COMMON, RESPONSE_JSON,
-				"false",
-				"Unable to write to flash",
-				"false"
-			);
-			server.setContentLength(strlen(buf));
-			server.send(500, MIME_JSON, buf);
+			firmwareUploadFailed(updater->getErrorCode());
 			return;
 		}
     }
@@ -1883,22 +1918,10 @@ void AmsWebServer::firmwareUpload() {
 		debugger->printf_P(PSTR("Upload complete\n"));
 
 		if(updater->completeFirmwareUpload(upload.totalSize)) {
+			firmwareUploadState = FIRMWARE_UPLOAD_DONE;
 			performRestart = true;
-			server.sendHeader(HEADER_LOCATION,F("/"));
-			server.send(302);
 		} else {
-			#if defined(AMS_REMOTE_DEBUG)
-			if (debugger->isActive(RemoteDebug::ERROR))
-			#endif
-			debugger->printf_P(PSTR("An error has occurred while activating new firmware\n"));
-			snprintf_P(buf, BUF_SIZE_COMMON, RESPONSE_JSON,
-				"false",
-				"Unable to activate new firmware",
-				"false"
-			);
-			server.setContentLength(strlen(buf));
-			server.send(500, MIME_JSON, buf);
-			return;
+			firmwareUploadFailed(updater->getErrorCode());
 		}
     }
 }

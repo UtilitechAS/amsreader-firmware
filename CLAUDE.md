@@ -222,6 +222,12 @@ Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`; `vX.Y.Z-rcN` runs `
 
 `src/cloud/` (CloudConnector, ZmartCharge) is excluded from ESP8266 builds via `build_src_filter = -<cloud/>` — these use mbedTLS headers that don't exist on ESP8266. KmpTalker (Kamstrup protocol) is ESP32-only, requires precompiled `.a` in `precompiled/<env>/`. Configuration over MQTT (`getconfig`/`setconfig`) and `DnsGuard` are `#if defined(ESP32)` only.
 
+### Firmware Upgrade
+
+`AmsFirmwareUpdater` handles both the online upgrade (one 4 kB block per request from the hub, each checked against `x-Chunk-MD5`, the image against `x-MD5`) and the web upload (`AmsWebServer::firmwareUpload()`, which answers once from `firmwarePost()` after the whole file is received). Every write is bounds-checked against the update partition (ESP32) or the staging area (ESP8266: 1 MB at 0x100000, so it never overlaps the running sketch) and fails with `AMS_UPDATE_ERR_TOO_LARGE`. A new error code needs an entry under `errors.upgrade` in `localazy/source/en.json`.
+
+On ESP32, `relocateOrRepartitionIfNecessary()` migrates devices with the old 0x140000 app partitions to `AMS_PARTITION_APP_SIZE`, one step per boot (see the comment above it). Each new table is checked, written in one erase and one write, and read back; a failed write puts the original table back. Tables without a coredump partition (release zips up to early v2.2.x) are migrated too; they get a coredump partition at the end of the old LittleFS. A release whose ESP32-S2 image exceeds 0x140000 cannot reach a device that has not migrated yet.
+
 ### Positions Within a Local Day
 
 A local day has 25 hours when DST ends and 23 when it starts. Hour of day and price point indexes are counted from local midnight in elapsed time with `src/LocalDay.h` (`localMidnightUtc()`, `hoursSinceLocalMidnight()`), never from the wall clock's `tm.Hour`, which repeats or skips an hour. `EnergyAccounting`'s `currentHour` and `PriceService`'s price point index follow this.

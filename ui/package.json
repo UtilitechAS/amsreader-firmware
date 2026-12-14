@@ -24,7 +24,7 @@
     "vite": "^8.3.5"
   },
   "dependencies": {
-    "cssnano": "^5.1.15",
+    "cssnano": "^10.1.1",
     "esbuild": ">=0.28.1"
   }
 }

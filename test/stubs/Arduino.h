@@ -32,6 +32,9 @@
 #ifndef strncmp_P
 #define strncmp_P strncmp
 #endif
+#ifndef strcmp_P
+#define strcmp_P strcmp
+#endif
 #ifndef snprintf_P
 #define snprintf_P snprintf
 #endif

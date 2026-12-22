@@ -5,7 +5,7 @@
  */
 
 #include "EntsoeA44Parser.h"
-#include "HardwareSerial.h"
+#include <Arduino.h>
 
 EntsoeA44Parser::EntsoeA44Parser(PricesContainer *container) {
     this->container = container;
@@ -52,7 +52,7 @@ size_t EntsoeA44Parser::write(uint8_t byte) {
         buf[pos++] = byte;
         if(pos == 3) {
             buf[pos++] = '\0';
-            if(strcmp_P(buf, PSTR("MWH"))) multiplier = 0.001;
+            if(strcmp_P(buf, PSTR("MWH")) == 0) multiplier = 0.001;
             docPos = DOCPOS_SEEK;
             pos = 0;
         }
@@ -87,9 +87,9 @@ size_t EntsoeA44Parser::write(uint8_t byte) {
             // This happens if there are two time series in the XML. We are only interrested in the first one, so we ignore the rest of the document
             if(container->hasPrice(0, PRICE_DIRECTION_IMPORT)) return 1;
 
-            if(strcmp_P(buf, PSTR("PT15M"))) {
+            if(strcmp_P(buf, PSTR("PT15M")) == 0) {
                 container->setup(15, 100, false);
-            } else if(strcmp_P(buf, PSTR("PT60M"))) {
+            } else if(strcmp_P(buf, PSTR("PT60M")) == 0) {
                 container->setup(60, 25, false);
             }
             docPos = DOCPOS_SEEK;

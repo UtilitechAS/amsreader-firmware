@@ -95,6 +95,9 @@ public:
     static uint8_t hanState(AmsData* meterState);
     static uint8_t mqttHandlerState(AmsMqttHandler* h);
     static uint8_t ntpState();
+    #if defined(ESP32)
+    static uint8_t wireGuardState(AmsConfiguration* config, const char** detail = NULL);
+    #endif
 
     // The contents of the services array, without the enclosing brackets, since
     // both callers embed it in a larger document.

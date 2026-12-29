@@ -15,6 +15,11 @@
 #define SWSERIAL_ISR_BUFFER_FACTOR 4
 #endif
 
+// Largest buffer size setting (in units of 64 bytes) used with software serial.
+// Same limit as the web UI: 4 = 256 bytes, which already costs 4 kB for the ISR
+// edge buffer. Larger values can be stored by older firmware (#1359).
+#define SWSERIAL_MAX_BUFFER_SIZE 4
+
 const uint32_t AUTO_BAUD_RATES[] = { 2400, 9600, 115200 };
 const uint8_t AUTO_BAUD_RATES_COUNT = sizeof(AUTO_BAUD_RATES) / sizeof(AUTO_BAUD_RATES[0]);
 #include "IEC6205675.h"
@@ -834,14 +839,12 @@ void PassiveMeterCommunicator::setupHanPort(uint32_t baud, uint8_t parityOrdinal
 					break;
 			}
 
-			uint8_t bufferSize = meterConfig.bufferSize;
-			#if defined(ESP8266)
-			if(bufferSize > 2) bufferSize = 2;
-			#endif
+			// Limit the setting itself, hanBuffer below is sized from it too
+			if(meterConfig.bufferSize > SWSERIAL_MAX_BUFFER_SIZE) meterConfig.bufferSize = SWSERIAL_MAX_BUFFER_SIZE;
 			#if defined(AMS_REMOTE_DEBUG)
 			if (debugger->isActive(RemoteDebug::DEBUG))
 			#endif
-			debugger->printf_P(PSTR("Using serial buffer size %d\n"), 64 * bufferSize);
+			debugger->printf_P(PSTR("Using serial buffer size %d\n"), 64 * meterConfig.bufferSize);
 			// The second capacity is the ISR edge buffer: one entry per bit
 			// transition, so up to (2 + data bits + parity) entries per byte.
 			// Sizing it equal to the byte buffer leaves room for only ~25 bytes
@@ -869,6 +872,13 @@ void PassiveMeterCommunicator::setupHanPort(uint32_t baud, uint8_t parityOrdinal
 	debugFramesLen = 0;
 	hanBufferSize = max(64 * meterConfig.bufferSize * 3, 512);
 	hanBuffer = (uint8_t*) malloc(hanBufferSize);
+	if(hanBuffer == NULL) {
+		#if defined(AMS_REMOTE_DEBUG)
+		if (debugger->isActive(RemoteDebug::ERROR))
+		#endif
+		debugger->printf_P(PSTR("Unable to allocate %d bytes for HAN buffer\n"), hanBufferSize);
+		hanBufferSize = 0; // loop() does not read the port without a buffer
+	}
 
 	// The library automatically sets the pullup in Serial.begin()
 	if(!meterConfig.rxPinPullup) {

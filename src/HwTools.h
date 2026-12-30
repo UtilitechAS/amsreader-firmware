@@ -18,6 +18,7 @@
 #include <DallasTemperature.h>
 #include <OneWire.h>
 #include "AmsConfiguration.h"
+#include "VoltageGuard.h"
 
 #define LED_INTERNAL 0
 #define LED_RED 1
@@ -64,7 +65,8 @@ private:
     uint8_t vccPin, vccGnd_r, vccVcc_r;
     float vccOffset, vccMultiplier;
     float vcc = 3.3; // Last known Vcc
-    float maxVcc = 3.28; // Best to have this close to max as a start, in case Pow-U reboots and starts off with a low voltage, we dont want that to be perceived as max
+    bool vccRead = false; // vcc holds a real reading
+    VoltageGuard voltageGuard;
     unsigned long lastVccRead = 0;
 
     uint16_t analogRange = 1024;

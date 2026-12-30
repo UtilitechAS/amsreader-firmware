@@ -79,6 +79,7 @@ ADC_MODE(ADC_VCC);
 #include "ConnectionHandler.h"
 #include "WiFiClientConnectionHandler.h"
 #include "NetworkWatchdog.h"
+#include "ReconnectWait.h"
 #include "GatewayPing.h"
 #include "WiFiAccessPointConnectionHandler.h"
 #include "EthernetConnectionHandler.h"
@@ -727,6 +728,7 @@ uint64_t lastErrorBlink = 0;
 unsigned long lastVoltageCheck = 0;
 int lastError = 0;
 
+ReconnectWait reconnectWait;
 bool vccLevel1 = true;
 bool vccLevel2 = true;
 
@@ -1743,7 +1745,12 @@ void connectToNetwork() {
 		return;
 	}
 	lastConnectRetry = millis();
-	if(!checkVoltageIfNeeded(0.1) && (millis() - lastConnectRetry) < 60000) {
+	#if defined(ESP32)
+	bool sufficient = checkVoltageIfNeeded(0.35); // Below this, loop() disconnects again
+	#else
+	bool sufficient = true;
+	#endif
+	if(!reconnectWait.mayConnect(lastConnectRetry, checkVoltageIfNeeded(0.1), sufficient)) {
 		debugW_P(PSTR("Voltage is not high enough to reconnect"));
 		return;
 	}
@@ -2047,6 +2054,7 @@ void handleDataSuccess(AmsData* data) {
 
 void postConnect() {
 	networkConnected = true;
+	reconnectWait.reset();
 
 	NetworkConfig network;
 	ch->getCurrentConfig(network);

@@ -36,6 +36,7 @@ pio test -e native_config     # AmsConfiguration tests against the stub EEPROM
 pio test -e native_watchdog   # NetworkWatchdog policy tests
 pio test -e native_localday   # LocalDay hour/price-point positions on DST change days
 pio test -e native_capacity   # Capacity tariff hour budget, headroom and status (CapacityBudget.h)
+pio test -e native_voltage    # Supply voltage check for bus powered devices (VoltageGuard.h)
 pio test -e native_boundedsend # boundedSend() deadline against real sockets
 ```
 
@@ -67,6 +68,7 @@ test/
   test_network_watchdog/ — Unity tests for NetworkWatchdog (env native_watchdog)
   test_local_day/     — Unity tests for LocalDay.h on 25 and 23 hour days (env native_localday)
   test_capacity_budget/ — Unity tests for CapacityBudget.h (env native_capacity)
+  test_voltage_guard/ — Unity tests for VoltageGuard.h (env native_voltage)
   test_bounded_send/  — Unity tests for boundedSend() on socket pairs (env native_boundedsend)
 scripts/
   addversion.py       — writes src/generated_version.h before compile

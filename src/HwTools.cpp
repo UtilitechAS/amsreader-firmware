@@ -595,23 +595,15 @@ bool HwTools::writeLedPin(uint8_t color, uint8_t state) {
 }
 
 bool HwTools::isVoltageOptimal(float range) {
-	if(boardType >= 1 && boardType <= 8 && maxVcc > 2.8) { // BUS-Power boards
-        unsigned long now = millis();
-        if(now - lastVccRead > 250) {
-		    vcc = getVcc();
-            lastVccRead = now;
-        }
-		if(vcc > 3.4 || vcc < 2.8) {
-            maxVcc = 0;
-			return true; // Voltage is outside the operating range, we have to assume voltage is OK
-		} else if(vcc > maxVcc) {
-			maxVcc = vcc;
-		} else {
-			float diff = min(maxVcc, (float) 3.3) - vcc;
-            return diff < range;
-		}
-	}
-	return true;
+    if(boardType < 1 || boardType > 8) return true; // Not a BUS-Power board
+    unsigned long now = millis();
+    // The first call must read: until then vcc is only a default value
+    if(!vccRead || now - lastVccRead > 250) {
+        vcc = getVcc();
+        vccRead = true;
+        lastVccRead = now;
+    }
+    return voltageGuard.isOptimal(vcc, range);
 }
 
 uint8_t HwTools::getBoardType() {
@@ -619,5 +611,5 @@ uint8_t HwTools::getBoardType() {
 }
 
 void HwTools::setMaxVcc(float vcc) {
-    this->maxVcc = min(3.3f, vcc);
+    voltageGuard.setBaseline(vcc);
 }

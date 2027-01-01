@@ -15,11 +15,6 @@
 #define SWSERIAL_ISR_BUFFER_FACTOR 4
 #endif
 
-// Largest buffer size setting (in units of 64 bytes) used with software serial.
-// Same limit as the web UI: 4 = 256 bytes, which already costs 4 kB for the ISR
-// edge buffer. Larger values can be stored by older firmware (#1359).
-#define SWSERIAL_MAX_BUFFER_SIZE 4
-
 const uint32_t AUTO_BAUD_RATES[] = { 2400, 9600, 115200 };
 const uint8_t AUTO_BAUD_RATES_COUNT = sizeof(AUTO_BAUD_RATES) / sizeof(AUTO_BAUD_RATES[0]);
 #include "IEC6205675.h"

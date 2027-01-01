@@ -572,6 +572,17 @@ void setup() {
 	}
 	#if defined(ESP8266)
 	resetBootCycleCounter(deepSleep);
+
+	// Older firmware can have stored a larger buffer than software serial can use on
+	// ESP8266. Correct the stored value too, otherwise the configuration page shows a
+	// value above its own limit and refuses to save anything (#1364). Pin 3 and 113
+	// are hardware serial.
+	if(meterConfig.rxPin != 3 && meterConfig.rxPin != 113 && meterConfig.bufferSize > SWSERIAL_MAX_BUFFER_SIZE) {
+		debugW_P(PSTR("Stored meter buffer size %d is too large for software serial, changing to %d"), meterConfig.bufferSize * 64, SWSERIAL_MAX_BUFFER_SIZE * 64);
+		meterConfig.bufferSize = SWSERIAL_MAX_BUFFER_SIZE;
+		config.setMeterConfig(meterConfig);
+		config.save();
+	}
 	#endif
 
 	if(rdc.magic != 0x4b) { // Bump when ResetDataContainer changes, as it survives reboots

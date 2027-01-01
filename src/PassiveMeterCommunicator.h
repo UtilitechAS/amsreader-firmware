@@ -20,6 +20,11 @@
 #include "SoftwareSerial.h"
 #endif
 
+// Largest buffer size setting (in units of 64 bytes) used with software serial.
+// Same limit as the web UI: 4 = 256 bytes, which already costs 4 kB for the ISR
+// edge buffer. Larger values can be stored by older firmware (#1359).
+#define SWSERIAL_MAX_BUFFER_SIZE 4
+
 extern const uint32_t AUTO_BAUD_RATES[];
 extern const uint8_t AUTO_BAUD_RATES_COUNT;
 
